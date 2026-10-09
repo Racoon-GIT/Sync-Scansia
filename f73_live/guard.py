@@ -71,8 +71,8 @@ class GuardAbort(RunStop):
 
 
 ALLOW_ROLES = ("P", "OS", "A", "A1", "A2", "I1", "I2", "L1", "L2", "B", "B1", "B2", "J1", "J2")
-# list 2 §5 guard 1: P, M (S0.1); A, A1, A2, I1, I2 (S1.1); B, B1, B2, J1, J2 (S2.1 / the first read of B);
-# each level id read on them is learned from the answers, not named here.
+# list 2 §5 guard 1: P, M (S0.1); A, A1, A2, I1, I2 (S1.1); B (S2.1: D1 selects no variant); B1, B2, J1, J2
+# (S2.4's D13); each level id read on them is learned from the answers, not named here.
 FIXES_ALLOW_ROLES = ("P", "M", "A", "A1", "A2", "I1", "I2", "B", "B1", "B2", "J1", "J2")
 PRODUCT_ROLES = ("A", "B")
 ITEM_ROLES = ("I1", "I2", "J1", "J2")
@@ -285,8 +285,9 @@ class SendGuard:
             return gid
 
     def bind_urls(self, urls: List[str]) -> None:
-        """List 2 §5 guard 1: the image URLs of the S0.4 read — each read in an answer — are the only
-        ones ``productSet``'s ``files`` may carry, and they appear in no other mutation."""
+        """List 2 §5 guard 1: X's first two image URLs (S0.4) — each read in an answer — are the only
+        ones ``productSet``'s ``files`` may carry; no image URL an answer carried (X's, or another outlet
+        member's read on the way to X) appears in any other mutation."""
         with self.lock:
             for url in urls:
                 if not isinstance(url, str) or not url.startswith("https://"):
@@ -456,8 +457,9 @@ class SendGuard:
             for gid, path in gids(variables):
                 if gid not in allowed:
                     self._refusal(f"{gid} at {path} is not on the allow-list", body, spec.name)
-            if self.urls and root != "productSet" and any(x in self.urls for x in strings(variables)):
-                self._refusal("an image URL read at S0.4 outside productSet's files", body, spec.name)
+            if self.seen_urls and root != "productSet" and any(x in self.seen_urls for x in strings(variables)):
+                # S0.4 may read up to three outlet members: any image URL an answer carried is for `files` only
+                self._refusal("an image URL read in an answer outside productSet's files", body, spec.name)
             rule = self.policy.rules.get(root)
             if rule is None:
                 self._refusal(f"no rule for mutation root {root}", body, spec.name)
@@ -826,7 +828,7 @@ def _rule2_product_set(g: SendGuard, v: Dict[str, Any], resend: bool, doc: Doc) 
             return ("every inventoryQuantities entry must be {locationId: M, name: available, quantity: 0}: "
                     "no quantity at Promo or any other location, no unit at Magazzino")
     if not g.urls or inp.get("files") != [{"originalSource": u, "contentType": "IMAGE", "alt": ""} for u in g.urls]:
-        return "files must be the image URLs read at S0.4, each bound from an answer, and nothing else"
+        return "files must be X's first two image URLs, bound at S0.4 from an answer, and nothing else"
     if inp != contract.product_set_input_fixes(m, g.urls, mag):
         return "the input is not list 2 §3's"
     return None

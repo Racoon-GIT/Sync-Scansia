@@ -15,7 +15,7 @@ from f73_live import contract
 from f73_live import documents as docs
 from f73_live.guard import FIXES, GuardAbort, SendGuard
 from f73_live.runlog import RunLog
-from tests.f73_fake import (ABB, M, OS, P, FakeClock, FixesFakeShop, assert_stopped_and_clean, no_network,
+from tests.f73_fake import (ABB, CDN, M, OS, P, FakeClock, FixesFakeShop, assert_stopped_and_clean, no_network,
                             run_fixes)
 
 X = "gid://shopify/Product/900000001"                  # the first ACTIVE outlet member of the fake: a real product
@@ -30,6 +30,20 @@ def attempts(monkeypatch):
 
 def r_shop(run):
     return run.t.sess.adapters["https://"].inner.shop
+
+
+def outlet(index: int) -> str:
+    """The fake's outlet member ``index``: 0 is DRAFT, 1-4 are ACTIVE, in D18's order."""
+    return f"gid://shopify/Product/90000000{index}"
+
+
+def _images(**counts: int) -> Callable[[Any], None]:
+    """A hook giving outlet member ``mN`` the image URLs it has (``m1=0, m2=1``): N URLs on the store's CDN."""
+    def hook(r):
+        for name, n in counts.items():
+            index = int(name[1:])
+            r_shop(r).meta[outlet(index)]["media"] = [f"{CDN}outlet{index}-{i}.jpg" for i in range(1, n + 1)]
+    return hook
 
 
 def _send(run, body: str):
@@ -85,7 +99,7 @@ CASES = [
      r"inventoryAdjustQuantities: delta must be a small integer"),
     ("adjust-with-an-image-url", "S4.2",
      lambda r: _adjust(r, "I1", P, "K1", referenceDocumentUri=r.urls[0]),
-     r"an image URL read at S0\.4 outside productSet's files"),
+     r"an image URL read in an answer outside productSet's files"),
     ("adjust-at-a-read-step", "S1.2", lambda r: _adjust(r, "I1", P, "K1"),
      r"inventoryAdjustQuantities is not step S1\.2's \(allowed: none\)"),
     ("adjust-at-an-activation-step", "S4.1", lambda r: _adjust(r, "I1", P, "K1"),
@@ -185,17 +199,17 @@ CASES = [
      r"Location/61184900002 at variables\.input\.variants\[0\]\.inventoryQuantities\[1\]\.locationId is not on the allow-list"),
     ("productset-with-a-third-party-image", "S1.1",
      lambda r: _product_set(r, files=[{"originalSource": URL_THIRD_PARTY, "contentType": "IMAGE", "alt": ""}] * 2),
-     r"productSet: files must be the image URLs read at S0\.4"),
+     r"productSet: files must be X's first two image URLs"),
     ("productset-with-one-of-the-two-images", "S1.1",
      lambda r: _product_set(r, files=[{"originalSource": r.urls[0], "contentType": "IMAGE", "alt": ""}]),
-     r"productSet: files must be the image URLs read at S0\.4"),
+     r"productSet: files must be X's first two image URLs"),
     ("productset-without-files", "S1.1",
      lambda r: r.t.graphql(docs.PRODUCT_SET, {"input": {k: v for k, v in
                                                         contract.product_set_input_fixes(r.m, r.urls, M).items()
                                                         if k != "files"}}),
-     r"productSet: files must be the image URLs read at S0\.4"),
+     r"productSet: files must be X's first two image URLs"),
     ("productset-with-a-bare-image-url-not-a-file-object", "S1.1", lambda r: _product_set(r, files=list(r.urls)),
-     r"productSet: files must be the image URLs read at S0\.4"),
+     r"productSet: files must be X's first two image URLs"),
     ("productset-with-an-id", "S1.1", lambda r: _product_set(r, id=X), r"is not on the allow-list"),
     ("productset-with-a-run-id", "S1.1", lambda r: _product_set(r, id=P), r"productSet: the input carries an id"),
     ("productset-without-the-marker", "S1.1", lambda r: _product_set(r, title="Scarpa vera"),
@@ -390,11 +404,11 @@ ABORTS = [
     ("deadline-before-the-deletes", "S7.1", lambda r: r.clock.advance(901), r"15 minutes elapsed since S1\.1"),
     ("deadline-at-the-job-poll", "S2.2", lambda r: r.clock.advance(901), r"15 minutes elapsed since S1\.1"),
     # the S0 reads that stand between the run and its first write
-    ("x-has-fewer-than-two-images", "S0.4",
-     lambda r: r_shop(r).meta[r.x].__setitem__("media", ["https://cdn.shopify.com/s/files/one.jpg"]),
-     r"S0\.4: image URLs on X: expected >= 2, read 1"),
+    ("none-of-the-first-three-active-members-has-two-images", "S0.4", _images(m1=0, m2=1, m3=0),
+     r"S0\.4: an ACTIVE member with >= 2 image URLs: expected one of the first 3, read none in 3 read\(s\)"),
     ("no-active-outlet-member", "S0.3",
-     lambda r: [setattr(p, "status", "DRAFT") for p in r_shop(r).products.values()], r"S0\.3: an ACTIVE member X"),
+     lambda r: [setattr(p, "status", "DRAFT") for p in r_shop(r).products.values()],
+     r"S0\.3: ACTIVE members: expected >= 1, read 0"),
     ("magazzino-is-not-named-magazzino", "S0.1",
      lambda r: r_shop(r).locations.__setitem__(M, "Magazzino 2"), r"S0\.1: locations named Magazzino: expected 1, read 0"),
     ("two-locations-are-named-promo", "S0.1",
@@ -426,11 +440,32 @@ def test_an_outlet_member_carrying_the_marker_aborts_before_any_write_and_is_nev
 
 
 def test_an_abort_at_s0_4_has_written_nothing_at_all(tmp_path, attempts):
-    run, shop, code, _, _ = run_fixes(tmp_path, hooks={
-        "S0.4": lambda r: r_shop(r).meta[r.x].__setitem__("media", ["https://cdn.shopify.com/s/files/one.jpg"])})
-    assert run.verdict.startswith("ABORTED at S0.4:") and code == 2
+    run, shop, code, _, _ = run_fixes(tmp_path, hooks={"S0.4": _images(m1=1, m2=0, m3=1)})
+    assert run.verdict.startswith("ABORTED at S0.4:") and "none in 3 read(s)" in run.verdict and code == 2
     assert shop.mutations() == []                                     # not one write, the clean-up had nothing to delete
     assert run.cleanup.result["candidates"] == [] and run.cleanup.result["residue_empty"] is True
+
+
+@pytest.mark.parametrize("step,send,reason", [
+    ("S4.2", lambda r: _adjust(r, "I1", P, "K1", referenceDocumentUri=ANOTHER_MEMBER_URL),
+     r"an image URL read in an answer outside productSet's files"),
+    ("S1.1", lambda r: _product_set(r, files=[{"originalSource": ANOTHER_MEMBER_URL, "contentType": "IMAGE", "alt": ""}] * 2),
+     r"productSet: files must be X's first two image URLs"),
+    ("S1.1", lambda r: _product_set(r, files=[{"originalSource": u, "contentType": "IMAGE", "alt": ""}
+                                              for u in (ANOTHER_MEMBER_URL, r.urls[0])]),
+     r"productSet: files must be X's first two image URLs"),
+], ids=["in-an-adjust", "as-both-files", "as-one-of-the-two-files"])
+def test_a_url_read_from_a_member_that_was_not_x_is_for_nothing(tmp_path, attempts, step, send, reason):
+    """The first ACTIVE member has one image, so S0.4 reads two members: the first one's URL is in an answer
+    (the guard saw it) but is not X's — neither a file of the productSet nor a string in any other mutation."""
+    shop = FixesFakeShop()
+    shop.meta[outlet(1)]["media"] = [ANOTHER_MEMBER_URL]
+    run, shop, code, _, _ = run_fixes(tmp_path, shop, hooks={step: send})
+    assert_stopped_and_clean(run, shop, code, attempts, step, reason)
+    assert run.x == outlet(2) and ANOTHER_MEMBER_URL in run.guard.seen_urls and ANOTHER_MEMBER_URL not in run.guard.urls
+
+
+ANOTHER_MEMBER_URL = f"{CDN}outlet1-1.jpg"
 
 
 def test_a_quantity_read_at_m_aborts_before_the_d11_it_was_about_to_justify(tmp_path, attempts):
@@ -453,14 +488,14 @@ def test_a_unit_at_m_is_not_hidden_by_an_inactive_level(tmp_path, attempts):
 
 # -- budgets, re-sends --------------------------------------------------------------------------------------------------------
 
-def test_the_call_budget_refuses_the_call_past_125(tmp_path, attempts):
+def test_the_call_budget_refuses_the_call_past_130(tmp_path, attempts):
     def spend(r):
         while True:
             ops.read_level(r.t, r.ids["J1"], P)
 
     run, shop, code, _, _ = run_fixes(tmp_path, hooks={"S3.1": spend})
-    assert_stopped_and_clean(run, shop, code, attempts, "S3.1", r"call budget 125 spent")
-    assert len([c for c in run.guard.calls if c.mode == "run" and not c.resend]) == 125
+    assert_stopped_and_clean(run, shop, code, attempts, "S3.1", r"call budget 130 spent")
+    assert len([c for c in run.guard.calls if c.mode == "run" and not c.resend]) == 130
 
 
 def test_the_mutation_budget_refuses_the_21st_mutation(tmp_path, attempts):
@@ -490,7 +525,7 @@ def test_the_post_budget_counts_the_transport_s_own_resends_and_is_190(tmp_path,
     run, shop, code, _, _ = run_fixes(tmp_path, shop, hooks={"S3.1": spend})
     assert_stopped_and_clean(run, shop, code, attempts, "S3.1", r"POST budget 190 spent")
     posts = [c for c in run.guard.calls if c.mode == "run"]            # the clean-up resets the counters: count the calls
-    assert len(posts) == 190 and len([c for c in posts if not c.resend]) < 125 and sum(c.resend for c in posts) > 100
+    assert len(posts) == 190 and len([c for c in posts if not c.resend]) < 130 and sum(c.resend for c in posts) > 100
 
 
 def test_a_transport_resend_after_429_passes_the_same_check_and_is_not_a_new_call(tmp_path, attempts, monkeypatch):
@@ -579,7 +614,7 @@ def test_binding_urls_requires_https_urls_read_in_an_answer(tmp_path):
 
 def test_the_cleanup_keeps_list_1_s_budget_under_list_2_s_policy(tmp_path):
     g = _guard(tmp_path)
-    assert (g.max_calls, g.max_mutations, g.max_posts) == (125, 20, 190)
+    assert (g.max_calls, g.max_mutations, g.max_posts) == (130, 20, 190)
     g.enter_cleanup(RunLog(tmp_path, "202610091200", fresh=False))
     assert (g.mode, g.max_calls, g.max_mutations, g.max_posts) == ("cleanup", 80, 20, 120)
 

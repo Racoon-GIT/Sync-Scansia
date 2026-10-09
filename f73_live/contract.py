@@ -41,11 +41,13 @@ MAX_CLEANUP_CALLS = 80
 MAX_CLEANUP_MUTATIONS = 20
 MAX_CLEANUP_POSTS = 120
 
-# list 2 §5 "Number of calls": 64-122 calls, 17-19 mutations; the caps are 125 calls, 20
+# list 2 §5 "Number of calls": 63-125 calls, 17-19 mutations; the caps are 130 calls, 20
 # mutations, 190 POSTs (the transport's re-sends); its clean-up keeps list 1's budget above.
-FIXES_MAX_RUN_CALLS = 125
+FIXES_MAX_RUN_CALLS = 130
 FIXES_MAX_RUN_MUTATIONS = 20
 FIXES_MAX_RUN_POSTS = 190
+# list 2 §5 S0.4: D6 on the ACTIVE outlet members in D18 order, until one has >= 2 image URLs — at most 3 reads.
+OUTLET_D6_READS = 3
 # list 2 §5 S1.3: T.mediaStatus "every 5 s, <= 60 s" (R 1-12); S2.2: T.job "every 3 s, <= 120 s" (R 1-40).
 MEDIA_POLL_S = 5
 MEDIA_POLL_FOR_S = 60
@@ -159,9 +161,10 @@ def product_set_input(marker: Marker, promo: str = PROMO) -> Dict[str, Any]:
 
 def product_set_input_fixes(marker: Marker, urls: Sequence[str], magazzino: str = MAGAZZINO) -> Dict[str, Any]:
     """List 2's S1.1 input (list 2 §3): list 1's, with each variant's ``inventoryQuantities`` at
-    Magazzino only (quantity 0, no Promo level — the 927-of-932 shape) and ``files`` = the image
-    URLs read at S0.4 from the first ACTIVE outlet member's own media (the store's CDN: nothing
-    uploaded from here, no third-party URL)."""
+    Magazzino only (quantity 0, no Promo level — the 927-of-932 shape) and ``files`` = X's first two
+    image URLs, X being the first ACTIVE outlet member in D18's order with at least two (S0.4 reads at
+    most :data:`OUTLET_D6_READS` of them; the store's own CDN: nothing uploaded from here, no
+    third-party URL)."""
     inp = _product_set(marker, magazzino)
     inp["files"] = [{"originalSource": url, "contentType": "IMAGE", "alt": ""} for url in urls]
     return inp

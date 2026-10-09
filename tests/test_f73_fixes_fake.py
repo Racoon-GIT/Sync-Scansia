@@ -64,13 +64,15 @@ def test_a_productset_at_magazzino_creates_levels_at_m_at_zero_and_none_at_promo
     assert [[x["location_id"] for x in v["levels"]] for v in inv] == [[M], [M]]
 
 
-def test_the_outlet_members_have_two_images_each_on_the_stores_cdn():
+def test_the_outlet_has_one_draft_and_four_active_members_with_two_images_each_on_the_stores_cdn():
     shop = FixesFakeShop()
     t = transport(shop)
     members = ops.enumerate_outlet_products(t)
-    first_active = next(x for x in members if x["status"] == "ACTIVE")
-    urls = ops.get_product_media(t, first_active["id"])
-    assert len(urls) == 2 and all(u.startswith("https://cdn.shopify.com/") for u in urls)
+    assert [m["status"] for m in members] == ["DRAFT", "ACTIVE", "ACTIVE", "ACTIVE", "ACTIVE"]      # D18's order
+    for member in members:
+        urls = ops.get_product_media(t, member["id"])
+        assert len(urls) == 2 and all(u.startswith("https://cdn.shopify.com/") for u in urls)
+    assert len({u for m in members for u in ops.get_product_media(t, m["id"])}) == 10                # all distinct
 
 
 # -- the store's two refusals, in its own words -------------------------------------------------------------------
@@ -119,6 +121,45 @@ def test_available_alone_is_accepted_and_creates_an_active_level_at_zero():
     lvl = level(shop, item, P)
     assert answer.ok and answer.level == {"id": lvl.id, "isActive": True}
     assert (lvl.active, lvl.available, lvl.committed, lvl.on_hand) == (True, 0, 0, 0)
+
+
+# -- the answers of D9 ---------------------------------------------------------------------------------------------------
+
+def test_d9_answers_quantity_after_change_null_as_the_store_does_and_still_applies_the_change():
+    """Run 202610091404, R059: the store answers ``quantityAfterChange`` null — so a runner that wants the level
+    must read it. The change is applied all the same."""
+    shop = FixesFakeShop()
+    t = transport(shop)
+    item = item_of(create_a(t))
+    assert ops.send_inventory(t, ops.activate_request(item, P, "k1")).ok
+    answer = ops.send_inventory(t, ops.adjust_request(item, P, 3, 0, "k2"))
+    assert answer.ok and [c["quantityAfterChange"] for c in answer.changes] == [None]
+    assert [(c["name"], c["delta"], c["location"]["id"], c["item"]["id"]) for c in answer.changes] == [
+        ("available", 3, P, item)]
+    assert level(shop, item, P).available == 3
+    again = ops.send_inventory(t, ops.adjust_request(item, P, 3, 0, "k2"))                           # the cached result: null too
+    assert again.ok and [c["quantityAfterChange"] for c in again.changes] == [None] and level(shop, item, P).available == 3
+
+
+def test_the_switch_gives_the_old_non_null_echo_back():
+    shop = FixesFakeShop()
+    shop.after_change_null = False
+    t = transport(shop)
+    item = item_of(create_a(t))
+    assert ops.send_inventory(t, ops.activate_request(item, P, "k1")).ok
+    answer = ops.send_inventory(t, ops.adjust_request(item, P, 3, 0, "k2"))
+    assert [c["quantityAfterChange"] for c in answer.changes] == [3]
+
+
+def test_an_ignored_adjust_answers_ok_and_applies_nothing():
+    shop = FixesFakeShop()
+    shop.adjust_ignored.add("k-ignored")
+    t = transport(shop)
+    item = item_of(create_a(t))
+    assert ops.send_inventory(t, ops.activate_request(item, P, "k1")).ok
+    answer = ops.send_inventory(t, ops.adjust_request(item, P, 3, 0, "k-ignored"))
+    assert answer.ok and level(shop, item, P).available == 0 and level(shop, item, P).on_hand == 0
+    assert ops.send_inventory(t, ops.adjust_request(item, P, 3, 0, "k-applied")).ok and level(shop, item, P).available == 3
 
 
 # -- the switches ------------------------------------------------------------------------------------------------------

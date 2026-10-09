@@ -113,7 +113,8 @@ def test_the_polls_and_the_caps_are_the_lists():
     assert (contract.MEDIA_POLL_S, contract.MEDIA_POLL_FOR_S, contract.MEDIA_TRIES) == (5, 60, 12)   # R 1-12
     assert (contract.JOB_POLL_S, contract.JOB_POLL_FOR_S, contract.JOB_TRIES) == (3, 120, 40)        # R 1-40
     assert (contract.FIXES_MAX_RUN_CALLS, contract.FIXES_MAX_RUN_MUTATIONS, contract.FIXES_MAX_RUN_POSTS) == (
-        125, 20, 190)
+        130, 20, 190)
+    assert contract.OUTLET_D6_READS == 3                                                          # S0.4: R 1-3
     assert (contract.MAX_CLEANUP_CALLS, contract.MAX_CLEANUP_MUTATIONS, contract.MAX_CLEANUP_POSTS) == (80, 20, 120)
     assert contract.RUN_DEADLINE_S == 15 * 60 and contract.SEARCH_POLL_S == 5 and contract.SEARCH_TRIES == 6
 

@@ -395,12 +395,19 @@ class FixesFakeShop(LiveFakeShop):
         super().__init__()
         self.locations = {P: "Promo", M: "Magazzino", ABB: "Abbigliamento"}
         self.refuse_last_level = True                       # R061, the store's answer
-        for n, gid in enumerate(sorted(self.meta)):         # the three outlet members: two images each, on the CDN
+        for i in (3, 4):                                    # five outlet members: one DRAFT, four ACTIVE (D18's order)
+            p = self.product(f"Scarpa Outlet {i}", status="ACTIVE", outlet=True, sku=f"REAL{i}",
+                             gid=f"gid://shopify/Product/90000000{i}")
+            self.meta[p.gid] = {"vendor": "Nike", "productType": "Sneakers", "collections": [], "publications": set(),
+                                "media": []}
+        for n, gid in enumerate(sorted(self.meta)):         # two images each, on the store's CDN
             self.meta[gid]["media"] = [f"{CDN}outlet{n}-{i}.jpg" for i in (1, 2)]
         # C3: F4 / T1 / E15 (``activation_keeps_units`` is the base fake's switch)
         self.deactivate_clears_units = False
         self.inactive_write_refused = False
         self.absent_write_refused = True                    # an adjust at an absent level: the fake's own refusal
+        self.after_change_null = True                       # D9 answers `quantityAfterChange` null (run 202610091404, R059)
+        self.adjust_ignored: Set[str] = set()               # idempotency keys whose D9 answers ok and applies nothing
         # C4
         self.old_body_ok_on_absent = False
         self.hide_inactive_quantities = False               # an inactive level answers `quantities: []`
@@ -509,7 +516,18 @@ class FixesFakeShop(LiveFakeShop):
                 return {"inventoryAdjustQuantities": {"inventoryAdjustmentGroup": None, "userErrors": [{
                     "field": ["input", "changes"], "message": "The item is not active at the location (the fake's words)",
                     "code": "INVALID_QUANTITY_DOCUMENT"}]}}
-        return super()._h_D9(v, body)
+        if v["idempotencyKey"] in self.adjust_ignored:      # ok, nothing applied: an answer is not the state
+            out: Dict[str, Any] = {"inventoryAdjustQuantities": {"inventoryAdjustmentGroup": {"changes": [
+                {"name": "available", "delta": c["delta"], "quantityAfterChange": c["delta"],
+                 "location": {"id": c["locationId"]}, "item": {"id": c["inventoryItemId"]}}
+                for c in v["input"]["changes"]]}, "userErrors": []}}
+        else:
+            out = super()._h_D9(v, body)
+        if self.after_change_null:                          # the store's answer: no quantity after the change
+            group = (out.get("inventoryAdjustQuantities") or {}).get("inventoryAdjustmentGroup") or {}
+            for change in group.get("changes") or []:
+                change["quantityAfterChange"] = None
+        return out
 
 
 class FakeAdapter(BaseAdapter):

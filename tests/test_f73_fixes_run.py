@@ -1,5 +1,5 @@
 """List 2 (docs/f7.3-fixes-live-check.md) on the offline store: §5's table in its order, every step's
-W / R inside the table's counts and the totals inside 17-19 mutations / 64-122 calls, each answer the
+W / R inside the table's counts and the totals inside 17-19 mutations / 63-125 calls, each answer the
 list leaves open (C1-C5) recorded as the store gives it, the two skip rules, the summary that states
 the answers, the run log opened before any write, the clean-up, the CLI's list selector."""
 from __future__ import annotations
@@ -15,7 +15,7 @@ from f73_live import contract
 from f73_live.check_fixes import FixesRun
 from f73_live.guard import FIXES, LIST1
 from f73_live.runner import Cleanup, Refused, run_cleanup
-from tests.f73_fake import (NOW, RUN_ID, TOKEN, FixesFakeShop, LiveFakeShop, cleanup_fixes, fake_keys, logical,
+from tests.f73_fake import (CDN, NOW, RUN_ID, TOKEN, FixesFakeShop, LiveFakeShop, cleanup_fixes, fake_keys, logical,
                             make_factory, no_network, run_fake, run_fixes)
 
 # -- list 2 §5's table ------------------------------------------------------------------------------------
@@ -52,19 +52,19 @@ SHORTEST = [
 
 # step: (W min, W max, R min, R max) — the table's "W 1", "R 1-12", "W 0-1, R 0-1" …
 RANGES = {
-    "S0.1": (0, 0, 1, 1), "S0.2": (0, 0, 1, 1), "S0.3": (0, 0, 1, 1), "S0.4": (0, 0, 1, 1), "S0.5": (0, 0, 0, 0),
+    "S0.1": (0, 0, 1, 1), "S0.2": (0, 0, 1, 1), "S0.3": (0, 0, 1, 1), "S0.4": (0, 0, 1, 3), "S0.5": (0, 0, 0, 0),
     "S1.1": (1, 1, 0, 0), "S1.2": (0, 0, 1, 1), "S1.3": (0, 0, 1, 12), "S1.4": (0, 0, 1, 1),
-    "S2.1": (1, 1, 0, 0), "S2.2": (0, 0, 1, 40), "S2.3": (0, 0, 3, 3), "S2.4": (0, 0, 2, 2),
+    "S2.1": (1, 1, 0, 0), "S2.2": (0, 0, 0, 40), "S2.3": (0, 0, 3, 3), "S2.4": (0, 0, 2, 2),
     "S3.1": (2, 2, 4, 4), "S3.2": (0, 0, 1, 1), "S3.3": (2, 2, 4, 4), "S3.4": (0, 0, 1, 1),
     "S4.1": (1, 1, 2, 2), "S4.2": (1, 1, 1, 1), "S4.3": (1, 1, 1, 1), "S4.4": (0, 0, 2, 2), "S4.5": (1, 1, 2, 2),
-    "S4.6": (1, 1, 1, 1), "S4.7": (0, 1, 1, 1),
+    "S4.6": (1, 1, 1, 1), "S4.7": (0, 1, 1, 2),
     "S5.1": (1, 1, 2, 2),
     "S6.1": (1, 1, 2, 2), "S6.2": (1, 1, 1, 1), "S6.3": (1, 1, 1, 1), "S6.4": (0, 1, 0, 1),
     "S7.1": (1, 1, 2, 2), "S7.2": (1, 1, 2, 2),
     "S8.1": (0, 0, 1, 6), "S8.2": (0, 0, 1, 1), "S8.3": (0, 0, 1, 1), "S8.4": (0, 0, 1, 1),
 }
 # "Number of calls", by group: step prefix → (W min, W max, R min, R max)
-GROUPS = {"S0": (0, 0, 4, 4), "S1": (1, 1, 3, 14), "S2": (1, 1, 6, 45), "S3": (4, 4, 10, 10), "S4": (5, 6, 10, 10),
+GROUPS = {"S0": (0, 0, 4, 6), "S1": (1, 1, 3, 14), "S2": (1, 1, 5, 45), "S3": (4, 4, 10, 10), "S4": (5, 6, 10, 11),
           "S5": (1, 1, 2, 2), "S6": (3, 4, 4, 5), "S7": (2, 2, 4, 4), "S8": (0, 0, 4, 9)}
 
 
@@ -89,11 +89,19 @@ def totals(run) -> Tuple[int, int]:
     return sum(1 for c in calls if c.op == "mutation"), len(calls)
 
 
+def outlet(index: int) -> str:
+    """The fake's outlet member ``index``: 0 is DRAFT, 1-4 are ACTIVE, in D18's order."""
+    return f"gid://shopify/Product/90000000{index}"
+
+
 def shop_with(**attrs: Any) -> FixesFakeShop:
     shop = FixesFakeShop()
     for name, value in attrs.items():
         if name == "key_policy":
             shop.key_policy.update(value)
+        elif name == "outlet_images":                   # {member index: how many image URLs it has}
+            for index, n in value.items():
+                shop.meta[outlet(index)]["media"] = [f"{CDN}outlet{index}-{i}.jpg" for i in range(1, n + 1)]
         else:
             assert hasattr(shop, name), name
             setattr(shop, name, value)
@@ -170,9 +178,11 @@ def test_no_status_write_no_publication_no_price_no_metafield_is_ever_sent(tmp_p
 
 SCENARIOS = [
     # (id, fake switches, answers asserted, (mutations, calls))
-    ("shortest", dict(media_processing_polls=0, job_done_after_polls=0), [
+    ("shortest-with-an-image-job", dict(media_processing_polls=0, job_done_after_polls=0), [
         ("C1.images_copied", True), ("C1.job_seconds", 0.0), ("C1.job_polls", 1), ("C1.a_polls", 1),
         ("C1.job_done_at_answer", False), ("C3.f4", "kept")], (17, 64)),
+    ("the-shortest-path", dict(media_processing_polls=0, duplicate_has_job=False), [       # no job to poll: R 0
+        ("C1.job_id", None), ("C1.job_polls", 0), ("C1.a_polls", 1), ("C1.images_copied", True)], (17, 63)),
     ("default", {}, [
         ("C1.images_copied", True), ("C1.a_images", 2), ("C1.a_ready", True), ("C1.a_polls", 3), ("C1.b_images", 2),
         ("C1.b_ready", True), ("C1.job_done", True), ("C1.job_seconds", 6.0), ("C1.job_polls", 3),
@@ -189,7 +199,7 @@ SCENARIOS = [
         ("C3.activation.units_before", 1), ("C3.activation.result", "dropped")], (17, 68)),
     ("activation-keeps-the-units", dict(activation_keeps_units=True), [
         ("C3.f4", "kept"), ("C3.activation.result", "kept"), ("C3.activation.units_before", 3),
-        ("C3.activation.units_after", 3)], (18, 69)),                   # S4.7 zeroes them: one more write
+        ("C3.activation.units_after", 3)], (18, 70)),                   # S4.7 zeroes them: a write and its read-back
     ("a-write-to-the-inactive-level-refused", dict(inactive_write_refused=True), [
         ("C3.t1.ok", False), ("C3.t1.available_before", 2), ("C3.t1.available_after", 2),
         ("C3.activation.units_before", 2), ("C3.activation.result", "dropped")], (17, 68)),
@@ -215,10 +225,13 @@ SCENARIOS = [
         ("C1.a_ready", False), ("C1.a_polls", 12), ("C1.b_ready", False), ("C1.images_copied", True)], (17, 77)),
     ("slow-media-and-job", dict(media_processing_polls=5, job_done_after_polls=7), [
         ("C1.a_polls", 6), ("C1.job_polls", 8), ("C1.job_seconds", 21.0)], (17, 76)),
+    ("the-first-active-member-has-one-image", dict(outlet_images={1: 1}), [("C1.images_copied", True)], (17, 69)),
+    ("the-first-two-active-members-have-no-usable-images", dict(outlet_images={1: 0, 2: 1}), [
+        ("C1.images_copied", True)], (17, 70)),
     ("the-longest-path", dict(media_never_ready=True, job_never_done=True, activation_keeps_units=True,
-                              key_policy={"key-K9": "resend_applied"}, delete_lag=5), [
+                              key_policy={"key-K9": "resend_applied"}, delete_lag=5, outlet_images={1: 0, 2: 1}), [
         ("C1.a_polls", 12), ("C1.job_polls", 40), ("C3.activation.result", "kept"), ("C5.applied", True)],
-     (19, 122)),
+     (19, 125)),
 ]
 
 
@@ -237,30 +250,160 @@ def test_every_answer_is_recorded_as_the_store_gives_it_and_every_step_stays_in_
         if verdict == "SKIPPED":
             assert (w, r) == (0, 0), step
             continue
-        if step == "S2.2" and name == "no-image-job-in-d1":
-            assert (w, r) == (0, 0)                                # no job id: nothing to poll (recorded, not in 1-40)
-            continue
         assert w_lo <= w <= w_hi and r_lo <= r <= r_hi, (step, (w, r), RANGES[step])
     for group, (w_lo, w_hi, r_lo, r_hi) in GROUPS.items():
         w = sum(v[0] for k, v in got.items() if k.startswith(group + "."))
         r = sum(v[1] for k, v in got.items() if k.startswith(group + "."))
-        if name != "no-image-job-in-d1":
-            assert w_lo <= w <= w_hi and r_lo <= r <= r_hi, (group, (w, r))
-    assert 17 <= totals(run)[0] <= 19 and (64 <= totals(run)[1] <= 122 or name == "no-image-job-in-d1")
+        assert w_lo <= w <= w_hi and r_lo <= r <= r_hi, (group, (w, r))
+    assert 17 <= totals(run)[0] <= 19 and 63 <= totals(run)[1] <= 125
     assert shop.marker_products() == [] and shop.violations == [] and attempts == []
     assert [r.name for r in run.steps] == STEP_ORDER
 
 
-def test_the_totals_over_the_scenarios_are_17_to_19_mutations_and_64_to_122_calls(tmp_path, attempts):
+def test_the_totals_over_the_scenarios_are_17_to_19_mutations_and_63_to_125_calls(tmp_path, attempts):
     seen = []
     for i, (name, attrs, _, _) in enumerate(SCENARIOS):
-        if name == "no-image-job-in-d1":
-            continue
         run, _, code, _, _ = run_fixes(tmp_path / str(i), shop_with(**attrs))
         assert code == 0
         seen.append(totals(run))
     assert min(m for m, _ in seen) == 17 and max(m for m, _ in seen) == 19
-    assert min(c for _, c in seen) == 64 and max(c for _, c in seen) == 122
+    assert min(c for _, c in seen) == 63 and max(c for _, c in seen) == 125
+
+
+# -- S0.4: the ACTIVE members in D18's order, at most three D6 reads -------------------------------------------------------
+
+def d6_reads(shop) -> List[str]:
+    """The ids of the D6 requests the store received before the productSet — S0.4's reads, in order."""
+    names = [x.name for x in shop.received]
+    stop = names.index("T.productSet") if "T.productSet" in names else len(names)
+    return [x.variables["id"] for x in shop.received[:stop] if x.name == "D6"]
+
+
+S0_4 = [
+    ("the-first-active-member-has-two", {}, [(1, 2)]),
+    ("the-first-has-one-the-second-has-two", {1: 1}, [(1, 1), (2, 2)]),
+    ("the-first-two-have-fewer-than-two", {1: 0, 2: 1}, [(1, 0), (2, 1), (3, 2)]),
+    ("a-later-member-with-images-is-not-read", {1: 2, 2: 2, 3: 2}, [(1, 2)]),
+]
+
+
+@pytest.mark.parametrize("name,images,reads", S0_4, ids=[c[0] for c in S0_4])
+def test_s0_4_reads_the_active_members_in_d18_order_until_one_has_two_urls(tmp_path, attempts, name, images, reads):
+    run, shop, code, _, _ = run_fixes(tmp_path, shop_with(outlet_images=images))
+    assert (code, run.verdict) == (0, "COMPLETED")
+    want = [{"member": outlet(i), "urls": n} for i, n in reads]
+    chosen = outlet(reads[-1][0])
+    assert run.d6_reads == want and run.x == chosen
+    assert d6_reads(shop) == [outlet(i) for i, _ in reads] and outlet(0) not in d6_reads(shop)   # DRAFT: never read
+    assert step_counts(run)["S0.4"] == (0, len(reads)) and 1 <= len(reads) <= contract.OUTLET_D6_READS
+    sent = next(x for x in shop.mutations() if x.name == "T.productSet").variables["input"]["files"]
+    assert [f["originalSource"] for f in sent] == run.urls == shop.meta[chosen]["media"][:2]       # X's first two
+    others = {u for i, _ in reads[:-1] for u in shop.meta[outlet(i)]["media"]}
+    assert not [x for x in shop.mutations() if any(u in json.dumps(x.variables) for u in others)]   # no other member's URL
+    logged = json.loads((run.log.dir / "urls.json").read_text(encoding="utf-8"))
+    assert logged == {"outlet_member": chosen, "urls": run.urls, "d6_reads": want}
+
+
+def test_s0_4_aborts_before_any_write_when_none_of_the_first_three_active_members_has_two_urls(tmp_path, attempts):
+    run, shop, code, _, _ = run_fixes(tmp_path, shop_with(outlet_images={1: 0, 2: 1, 3: 0}))   # the 4th has two: never read
+    assert run.verdict.startswith("ABORTED at S0.4:") and "none in 3 read(s)" in run.verdict and code == 2
+    assert d6_reads(shop) == [outlet(1), outlet(2), outlet(3)]
+    assert outlet(4) not in [x.variables.get("id") for x in shop.received]
+    assert step_counts(run)["S0.4"] == (0, 3) and "S0.5" not in step_counts(run)
+    assert shop.mutations() == [] and run.cleanup.result["candidates"] == []        # nothing written, nothing to delete
+    assert run.cleanup.result["residue_empty"] is True and shop.marker_products() == [] and attempts == []
+
+
+def test_s0_4_with_fewer_than_three_active_members_reads_them_all_then_aborts(tmp_path, attempts):
+    shop = shop_with(outlet_images={1: 1})
+    for index in (2, 3, 4):
+        shop.products[outlet(index)].status = "DRAFT"
+    run, shop, code, _, _ = run_fixes(tmp_path, shop)
+    assert run.verdict.startswith("ABORTED at S0.4:") and "none in 1 read(s)" in run.verdict
+    assert d6_reads(shop) == [outlet(1)] and shop.mutations() == [] and code == 2
+
+
+def test_s0_4_counts_a_member_that_reads_null_as_a_read_with_no_urls(tmp_path, attempts):
+    run, shop, code, _, _ = run_fixes(tmp_path, hooks={"S0.4": lambda r: r_shop_of(r).products.pop(outlet(1))})
+    assert (code, run.verdict) == (0, "COMPLETED") and run.x == outlet(2)
+    assert run.d6_reads == [{"member": outlet(1), "urls": 0, "note": "null"}, {"member": outlet(2), "urls": 2}]
+
+
+def test_s0_4_s_bound_urls_are_x_s_and_no_other_member_s_even_though_it_was_read(tmp_path, attempts):
+    """The member read first had one image: its URL is in an answer (the guard saw it) but is not X's, so it
+    is neither bound for the productSet nor allowed in any other mutation."""
+    run, shop, code, _, _ = run_fixes(tmp_path, shop_with(outlet_images={1: 1}))
+    seen_not_bound = set(shop.meta[outlet(1)]["media"])
+    assert code == 0 and seen_not_bound <= run.guard.seen_urls and not seen_not_bound & set(run.guard.urls)
+    assert run.guard.urls == run.urls == shop.meta[outlet(2)]["media"][:2]
+
+
+# -- S2.2 with nothing to poll ------------------------------------------------------------------------------------------------
+
+def test_s2_2_with_no_image_job_in_d1_polls_nothing_and_is_a_fail_row(tmp_path, attempts):
+    run, shop, code, _, _ = run_fixes(tmp_path, shop_with(duplicate_has_job=False))
+    assert (code, run.verdict) == (0, "COMPLETED")
+    assert verdicts(run)["S2.2"] == "FAIL" and "S2.2" not in step_counts(run)            # R 0: not one T.job read
+    assert "T.job" not in [x.name for x in shop.received] and "no imageJob returned" in run.answer_texts()["C1"]
+    assert run.answers["C1"]["job_polls"] == 0 and run.answers["C1"]["job_done"] is None
+
+
+# -- S4.7: the level read back after the zeroing --------------------------------------------------------------------------------
+
+def s4_7(run) -> List[str]:
+    return [c.doc for c in run.guard.calls if c.mode == "run" and c.step == "S4.7" and not c.resend]
+
+
+def checks_of(run, step: str) -> Dict[str, Dict[str, Any]]:
+    return {c["label"]: c for c in next(r for r in run.steps if r.name == step).checks}
+
+
+def test_s4_7_reads_the_level_back_after_the_zeroing_because_the_store_answers_null(tmp_path, attempts):
+    """Run 202610091404, R059: ``quantityAfterChange`` is null in the store's answer — so it is not the oracle."""
+    run, shop, code, _, _ = run_fixes(tmp_path, shop_with(activation_keeps_units=True))
+    assert (code, run.verdict) == (0, "COMPLETED") and verdicts(run)["S4.7"] == "PASS"
+    assert s4_7(run) == ["D12", "D9", "D12"]                                  # W 1, R 2: before, the zeroing, the read-back
+    d9 = next(c for c in run.guard.calls if c.step == "S4.7" and c.doc == "D9")
+    answer = json.loads((run.log.dir / d9.ans_file).read_text(encoding="utf-8"))
+    changes = answer["data"]["inventoryAdjustQuantities"]["inventoryAdjustmentGroup"]["changes"]
+    assert [c["quantityAfterChange"] for c in changes] == [None]               # what the store said: no quantity
+    checks = checks_of(run, "S4.7")
+    assert not [label for label in checks if "quantityAfterChange" in label]
+    assert checks["I1@P after the zeroing"]["ok"] is True
+    assert json.loads(checks["I1@P after the zeroing"]["read"]) == {"active": True, "available": 0, "committed": 0,
+                                                                     "on_hand": 0}
+    assert step_counts(run)["S4.7"] == (1, 2) and totals(run) == (18, 70)
+
+
+def test_s4_7_fails_its_row_when_the_store_answers_ok_and_applied_nothing(tmp_path, attempts):
+    """The row's oracle is the state: an ok answer with the units still there is a FAIL, whatever it echoes."""
+    shop = shop_with(activation_keeps_units=True, adjust_ignored={"key-K7"})
+    run, shop, code, _, _ = run_fixes(tmp_path, shop)
+    assert (code, run.verdict) == (0, "COMPLETED") and verdicts(run)["S4.7"] == "FAIL"
+    checks = checks_of(run, "S4.7")
+    assert checks["D9 (K7)"]["ok"] is True and checks["I1@P after the zeroing"]["ok"] is False
+    assert json.loads(checks["I1@P after the zeroing"]["read"])["available"] == 3
+    assert s4_7(run) == ["D12", "D9", "D12"] and totals(run) == (18, 70) and shop.marker_products() == []
+
+
+def test_a_refused_zeroing_is_recorded_and_the_read_back_says_what_is_left(tmp_path, attempts):
+    """S4.6's activation refused leaves the level inactive with its 2 units; S4.7's write to it is refused too."""
+    shop = shop_with(inactive_write_refused=True, activate_refused="refused (the fake's)",
+                     activate_refused_when=lambda v: v["idempotencyKey"] == "key-K6")
+    run, shop, code, _, _ = run_fixes(tmp_path, shop)
+    assert (code, run.verdict) == (0, "COMPLETED") and verdicts(run)["S4.7"] == "FAIL"
+    checks = checks_of(run, "S4.7")
+    assert checks["D9 (K7)"]["ok"] is False and '"ok": false' in checks["D9 (K7)"]["read"]      # the answer, as read
+    assert checks["I1@P after the zeroing"]["ok"] is False
+    assert json.loads(checks["I1@P after the zeroing"]["read"]) == {"active": False, "available": 2, "committed": 0,
+                                                                     "on_hand": 2}
+    assert s4_7(run) == ["D12", "D9", "D12"] and totals(run) == (18, 70)
+
+
+def test_s4_7_with_no_unit_writes_nothing_and_reads_once(tmp_path, attempts):
+    run, shop, code, _, _ = run_fixes(tmp_path)
+    assert code == 0 and s4_7(run) == ["D12"] and step_counts(run)["S4.7"] == (0, 1)
+    assert "I1@P available (no write)" in checks_of(run, "S4.7")
 
 
 # -- the skip rules -----------------------------------------------------------------------------------------------------
@@ -324,7 +467,7 @@ def test_s4_3_refused_records_s4_4_to_s4_6_as_not_constructible_and_s4_7_still_z
     assert (c3["f4"], c3["t2"], c3["t1"], c3["activation"]) == ("refused", "not constructible", "not constructible",
                                                                  "not constructible")
     counts = step_counts(run)
-    assert counts["S4.7"] == (1, 1)                  # the level still holds the 2 units: zeroed before the delete
+    assert counts["S4.7"] == (1, 2)                  # the level still holds the 2 units: zeroed, then read back
     assert all(s not in counts for s in ("S4.4", "S4.5", "S4.6"))
     assert sum(1 for x in shop.mutations() if x.name == "D9" and x.variables["idempotencyKey"] == "key-K7") == 1
     assert shop.marker_products() == [] and attempts == []
@@ -416,9 +559,9 @@ def test_the_run_log_has_the_keys_the_urls_and_the_list_before_any_write(tmp_pat
     assert header["list"] == "fixes" and header["keys"] == fake_keys(contract.FIXES_KEY_NAMES)
     assert sorted(header["keys"]) == sorted(contract.FIXES_KEY_NAMES) and header["key_aliases"] == {"KA": "K9"}
     assert header["magazzino"] == contract.MAGAZZINO and "online_store" not in header
-    assert header["caps"] == {"calls": 125, "mutations": 20, "posts": 190} and len(header["contract_sha256"]) == 64
+    assert header["caps"] == {"calls": 130, "mutations": 20, "posts": 190} and len(header["contract_sha256"]) == 64
     assert json.loads((run.log.dir / "urls.json").read_text(encoding="utf-8")) == {
-        "outlet_member": "gid://shopify/Product/900000001", "urls": run.urls}
+        "outlet_member": outlet(1), "urls": run.urls, "d6_reads": [{"member": outlet(1), "urls": 2}]}
     events = [json.loads(line) for line in (run.log.dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     first_write = next(i for i, e in enumerate(events) if e.get("kind") == "step" and e.get("step") == "S1.1")
     kinds = [(e["kind"], e.get("step")) for e in events[:first_write]]
@@ -465,7 +608,7 @@ def test_a_second_run_in_the_same_minute_refuses_in_list_2_too(tmp_path, attempt
 
 
 def test_the_policy_carries_the_lists_caps_and_documents():
-    assert FIXES.budget == (125, 20, 190) and LIST1.budget == (99, 30, 150)
+    assert FIXES.budget == (130, 20, 190) and LIST1.budget == (99, 30, 150)
     assert FIXES.live_statuses == ("DRAFT",) and LIST1.live_statuses == ("DRAFT", "ARCHIVED")
     assert FIXES.level_locations == (contract.PROMO, contract.MAGAZZINO) and FIXES.zero_at == (contract.MAGAZZINO,)
     assert FIXES.docs and not FIXES.docs & {"D2", "D3", "D4", "D15", "D16", "D17", "T.publication", "T.unpublish"}

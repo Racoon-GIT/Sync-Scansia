@@ -70,8 +70,10 @@ class FixesRun(Run):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.answers: Dict[str, Dict[str, Any]] = {f"C{n}": {} for n in range(1, 6)}
-        self.x: Optional[str] = None                 # X: the first ACTIVE outlet member (S0.3)
-        self.urls: List[str] = []                    # its first two image URLs (S0.4)
+        self.actives: List[Dict[str, Any]] = []      # the ACTIVE outlet members, in D18's order (S0.3)
+        self.x: Optional[str] = None                 # X: the first of them with >= 2 image URLs (S0.4)
+        self.urls: List[str] = []                    # X's first two image URLs (S0.4)
+        self.d6_reads: List[Dict[str, Any]] = []     # the members S0.4 read, in order, with their URL counts
         self.dup: Optional[ops.Duplicated] = None    # D1's answer (S2.1)
         self.t_dup = 0.0                             # the clock at that answer
         self.d10_refused: List[str] = []             # S3.1: the variants whose D10 was refused
@@ -177,25 +179,38 @@ class FixesRun(Run):
         with self.step("S0.2", "D20 sku:<SKU>: 0 edges"):
             _, meta = resolvers._resolve_candidates(self.t, self.m.sku)
             self.require("edges", 0, meta["server_count"], meta["server_count"] == 0)
-        with self.step("S0.3", "D18 outlet: non-null, no member carries the marker; the first ACTIVE member X"):
+        with self.step("S0.3", "D18 outlet (one page): non-null, no member carries the marker; its ACTIVE members "
+                               "in order"):
+            first = len(self.guard.calls)
             members = ops.enumerate_outlet_products(self.t)
+            pages = sum(1 for c in self.guard.calls[first:] if c.doc == "D18" and not c.resend)
             marked = [x.get("id") for x in members if "ZZ-F73" in (x.get("title") or "")]
             self.check("members", "at least one", len(members), len(members) > 0)
+            self.check("D18 pages read", 1, pages, pages == 1)
             self.require("members carrying the marker", [], marked, not marked)
-            first = next((x for x in members if x.get("status") == "ACTIVE"), None)
-            self.require("an ACTIVE member X", "present", first["id"] if first else "none", first is not None)
-            self.x = first["id"]
-        with self.step("S0.4", "D6 on X (read-only): >= 2 image URLs for A's two files"):
-            urls = ops.get_product_media(self.t, self.x)
-            self.require("image URLs on X", ">= 2", len(urls), len(urls) >= 2)
-            self.urls = urls[:2]
-            self.check("the two URLs", "two distinct https URLs", self.urls,
+            self.actives = [x for x in members if x.get("status") == "ACTIVE"]
+            self.require("ACTIVE members", ">= 1", len(self.actives), len(self.actives) >= 1)
+        with self.step("S0.4", "D6 on the ACTIVE members in order until one X has >= 2 image URLs (at most 3 reads)"):
+            for member in self.actives[:contract.OUTLET_D6_READS]:
+                try:
+                    got, note = ops.get_product_media(self.t, member["id"]), None
+                except ops.ProductNotFound:
+                    got, note = [], "null"
+                self.d6_reads.append({"member": member["id"], "urls": len(got), **({"note": note} if note else {})})
+                if len(got) >= 2:
+                    self.x, self.urls = member["id"], got[:2]
+                    break
+            self.check("D6 reads, in D18's order", f"until one has >= 2 image URLs, at most {contract.OUTLET_D6_READS}",
+                       self.d6_reads, True)
+            self.require("an ACTIVE member with >= 2 image URLs", f"one of the first {contract.OUTLET_D6_READS}",
+                         self.x or f"none in {len(self.d6_reads)} read(s)", self.x is not None)
+            self.check("X's first two URLs", "two distinct https URLs", self.urls,
                        len(set(self.urls)) == 2 and all(u.startswith("https://") for u in self.urls))
             hosts = sorted({urlparse(u).hostname or "" for u in self.urls})
             self.check("host (the store's CDN)", ["cdn.shopify.com"], hosts, hosts == ["cdn.shopify.com"])
             self.guard.bind_urls(self.urls)
         with self.step("S0.5", "run log: RUN_ID, marker, K1…K9 (+KB, KC) and X's URLs on disk before any write"):
-            self.log.write_json("urls.json", {"outlet_member": self.x, "urls": self.urls})
+            self.log.write_json("urls.json", {"outlet_member": self.x, "urls": self.urls, "d6_reads": self.d6_reads})
             header = json.loads((self.log.dir / "header.json").read_text(encoding="utf-8"))
             ok = (header.get("run_id") == self.run_id and header.get("keys") == self.keys
                   and (header.get("marker") or {}).get("sku") == self.m.sku and header.get("list") == self.LIST)
@@ -448,14 +463,16 @@ class FixesRun(Run):
                                     "units_before": units_before, "units_after": after["available"],
                                     "result": _units_result(units_before, after["available"])}
                 self.i1_p = after
-        with self.step("S4.7", "D12; D9 to 0 if any unit (K7): I1@P at 0", roots=(ADJ,)):
+        with self.step("S4.7", "D12; D9 to 0 if any unit (K7); D12 if written: I1@P at 0", roots=(ADJ,)):
             level = self._level("I1")
             live = level["available"]
             if live:
                 ans = self._send(ops.adjust_request(i1, P, -live, live, keys["K7"]))
-                after = next((c.get("quantityAfterChange") for c in ans.get("changes") or []), None)
+                after = self._level("I1")           # the oracle is the state: the store answers quantityAfterChange
+                #                                     null (run 202610091404, R059), so the answer says nothing here
                 self.check("D9 (K7)", "ok", ans, ans["ok"])
-                self.check("quantityAfterChange (the answer's: the table has R 1 here)", 0, after, after == 0)
+                self.check("I1@P after the zeroing", "available 0", self._state(after),
+                           after["present"] and after["available"] == 0)
             elif not level["present"]:                      # an absent level holds no unit: nothing to zero
                 self.check("I1@P (absent: no unit to zero)", "at 0, or absent", self._state(level), level["found"])
             else:
