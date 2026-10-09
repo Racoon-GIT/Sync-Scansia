@@ -96,6 +96,11 @@ def test_the_token_reaches_no_log_file_and_no_output_line(tmp_path, attempts, ca
     caplog.set_level("DEBUG")
     run, shop, code, lines, _ = run_fake(tmp_path)
     assert code == 0
+    aborted = LiveFakeShop()                                             # an abort, its clean-up, a clean-up alone
+    run2, _, code2, lines2, _ = run_fake(tmp_path / "abort", aborted, hooks={"S2.4": lambda r: setattr(r_shop(r), "version", None)})
+    res, _ = cleanup_fake(tmp_path / "abort", aborted)
+    assert code2 == 2 and res["residue_empty"] is True
+    lines = lines + lines2
 
     def leaks(root: Path) -> List[str]:
         return [str(p) for p in root.rglob("*") if p.is_file() and TOKEN.encode() in p.read_bytes()]
@@ -255,6 +260,87 @@ def test_cleanup_run_id_alone_finishes_a_run_that_died(tmp_path, attempts, monke
     assert shop.marker_products() == [] and shop.violations == [] and attempts == []
 
 
+def test_a_fresh_cleanup_deletes_a_product_known_only_from_the_log(tmp_path, attempts, monkeypatch):
+    """The review's finding 1: A never indexed by the searches, the run dead before its
+    clean-up — the fresh clean-up reads A by its id from the log, checks the marker on
+    that answer, deletes it, and proves it gone by id, not by a lagging search."""
+    shop = LiveFakeShop()
+    shop.index_lag = 10_000                                            # the searches never show A
+    original = Cleanup.execute
+    monkeypatch.setattr(Cleanup, "execute", lambda self: {"residue_empty": False})
+    run, shop, code, _, _ = run_fake(tmp_path, shop, hooks={"S1.3": lambda r: r.guard.stop("killed")})
+    monkeypatch.setattr(Cleanup, "execute", original)
+    assert code == 3 and len(shop.marker_products()) == 1
+    res, _ = cleanup_fake(tmp_path, shop)
+    assert res["deleted"] == [run.ids["A"]] and res["left"] == [] and res["residue_empty"] is True
+    assert shop.marker_products() == [] and attempts == [] and shop.violations == []
+
+
+def test_a_failed_delete_of_an_unindexed_product_is_not_an_empty_residue(tmp_path, attempts):
+    shop = LiveFakeShop()
+    shop.index_lag = 10_000
+    run, shop, code, _, _ = run_fake(tmp_path, shop, hooks={
+        "S1.3": lambda r: (r_shop(r).delete_refuses.add(r.ids["A"]), r.guard.stop("killed"))})
+    res = run.cleanup.result
+    assert res["left"] == [run.ids["A"]] and res["residue_empty"] is False and code == 3
+    assert shop.marker_products() == [run.ids["A"]]
+
+
+def test_the_cleanup_rule_refuses_an_allow_listed_id_that_skipped_the_marker(tmp_path, attempts):
+    """In the clean-up the allow-list still holds the run's ids (A1 here): the
+    productDelete rule, not the id sweep, is what refuses it."""
+    run, shop, code, _, _ = run_fake(tmp_path, hooks={"S1.3": _status("A", "ACTIVE"),
+                                                      "C.2": lambda c: ops.product_delete(c.t, c.ids["A1"])})
+    cleanup_refusals = [r for r in run.guard.refusals if r["mode"] == "cleanup"]
+    assert [r["reason"] for r in cleanup_refusals] == [f"productDelete: {run.ids['A1']} did not pass the marker check"]
+    assert [x for x in shop.received if x.root == "productDelete"] == []
+
+
+def test_a_delete_that_answers_success_but_leaves_the_product_is_not_an_empty_residue(tmp_path, attempts):
+    """S3.15's by-id reads, not the lagging searches, decide the run's residue: a
+    product still read by id sends the run to its clean-up, which proves it left."""
+    shop = LiveFakeShop()
+    shop.index_lag = 10_000
+    run, shop, code, _, _ = run_fake(tmp_path, shop, hooks={"S3.14": lambda r: r_shop(r).delete_noop.add(r.ids["A"])})
+    assert run.verdict == "COMPLETED" and {r.name: r.verdict for r in run.steps}["S3.15"] == "FAIL"
+    assert run.cleanup is not None and run.cleanup.result["left"] == [run.ids["A"]] and code == 3
+
+
+def test_a_create_answered_without_the_marker_aborts_and_is_reported_not_deleted(tmp_path, attempts):
+    """S1.1 requires the marker: nothing more is written on a product whose answer
+    does not carry it, and the clean-up reports it instead of deleting it."""
+    shop = LiveFakeShop()
+    shop.productset_vendor = "Nike"
+    run, shop, code, _, _ = run_fake(tmp_path, shop)
+    assert run.verdict.startswith("ABORTED at S1.1:") and "vendor (the marker)" in run.verdict
+    assert [x.root for x in shop.received if x.op == "mutation"] == ["productSet"]
+    res = run.cleanup.result
+    assert [r["failed"] for r in res["reported"]] == [["vendor"]] and res["residue_empty"] is False and code == 3
+
+
+def test_t3d_reads_concurrent_off_a_top_level_error_too(tmp_path, attempts):
+    run, shop, code, _, sleeps = run_fake(tmp_path, concurrent={"key-K2": "concurrent_toplevel"})
+    assert (code, run.verdict) == (0, "COMPLETED")
+    t3d = next(r for r in run.steps if r.name == "S3.4")
+    assert t3d.verdict == "PASS" and t3d.note == "CONCURRENT observed at attempt 1"
+    assert [d for s, d in logical(run) if s == "S3.4"].count("D9") == 3 and sleeps == [contract.CONCURRENT_RESEND_S]
+
+
+def test_sigterm_still_runs_the_clean_up(tmp_path, attempts):
+    import os
+    import signal
+
+    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        cli.stop_on_signals()
+        run, shop, code, _, _ = run_fake(tmp_path, hooks={"S2.4": lambda r: os.kill(os.getpid(), signal.SIGTERM)})
+    finally:
+        for s, h in saved.items():
+            signal.signal(s, h)
+    assert run.verdict.startswith("ABORTED at S2.4: KeyboardInterrupt")
+    assert code == 2 and run.cleanup.result["residue_empty"] is True and shop.marker_products() == []
+
+
 # -- refusals before any call --------------------------------------------------------------------------------
 
 def _never(config):
@@ -264,9 +350,22 @@ def _never(config):
 def test_the_night_window_refuses_before_anything(tmp_path):
     night = datetime(2026, 10, 9, 1, 30, tzinfo=timezone.utc)   # 03:30 Europe/Rome
     run = Run(token=TOKEN, log_root=tmp_path, transport_factory=_never, now_utc=lambda: night, out=lambda s: None)
-    with pytest.raises(Refused, match="inside 02:45-05:30"):
+    with pytest.raises(Refused, match="could reach 02:45-05:30"):
         run.execute()
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("utc,refused", [((0, 24), False), ((0, 25), True), ((3, 29), True), ((3, 30), False)])
+def test_the_window_is_refused_from_20_minutes_before_it(tmp_path, attempts, utc, refused):
+    """CEST: 00:25 UTC is 02:25 Europe/Rome — a 15-minute run and its clean-up could reach 02:45."""
+    when = datetime(2026, 10, 9, utc[0], utc[1], tzinfo=timezone.utc)
+    run = Run(token=TOKEN, log_root=tmp_path, transport_factory=_never, now_utc=lambda: when, out=lambda s: None)
+    if refused:
+        with pytest.raises(Refused, match="could reach 02:45-05:30"):
+            run.execute()
+    else:                                                                # past the window check: the run started
+        run.execute()
+        assert (tmp_path / f"f73-live-{when:%Y%m%d%H%M}" / "header.json").is_file()
 
 
 def test_other_code_bytes_refuse_before_anything(tmp_path, monkeypatch):

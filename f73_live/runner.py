@@ -63,8 +63,11 @@ def preflight(now_utc: Optional[datetime]) -> None:
         from zoneinfo import ZoneInfo
 
         rome = now_utc.astimezone(ZoneInfo("Europe/Rome"))
-        if contract.NIGHT_START <= (rome.hour, rome.minute) < contract.NIGHT_END:
-            raise Refused(f"{rome:%H:%M} Europe/Rome is inside 02:45-05:30 (list §5 window)")
+        minute = rome.hour * 60 + rome.minute
+        start = contract.NIGHT_START[0] * 60 + contract.NIGHT_START[1] - contract.NIGHT_LEAD_MIN
+        if start <= minute < contract.NIGHT_END[0] * 60 + contract.NIGHT_END[1]:
+            raise Refused(f"{rome:%H:%M} Europe/Rome: a run started now could reach 02:45-05:30 "
+                          f"(list §5 window; refused from {contract.NIGHT_LEAD_MIN} min before)")
 
 
 def _code_revision() -> str:
@@ -94,6 +97,12 @@ def _answer(result: Any) -> Dict[str, Any]:
                 "errors": [{k: e.get(k) for k in ("field", "message", "code")} for e in result.errors],
                 "changes": list(result.changes), "level": result.level}
     return {"ok": False, "exception": type(result).__name__, "message": str(result)}
+
+
+def _concurrent(answer: Dict[str, Any]) -> bool:
+    """CONCURRENT as a userError code, or as a top-level error the transport refused
+    with (its message names the codes, ``transport.py:217-228``)."""
+    return C_CONCURRENT in (answer.get("codes") or []) or C_CONCURRENT in (answer.get("message") or "")
 
 
 def _reordered(body: str) -> str:
@@ -251,7 +260,7 @@ class Run(_Session):
 
     def __init__(self, *, token: str, log_root: Path = DEFAULT_ROOT,
                  transport_factory: Callable[[ShopifyConfig], ShopifyTransport] = ShopifyTransport,
-                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  now_utc: Optional[Callable[[], datetime]] = None,
                  new_key: Optional[Callable[[str], str]] = None,
                  hooks: Optional[Dict[str, Callable[[Any], None]]] = None,
@@ -270,6 +279,7 @@ class Run(_Session):
         self.t5_ok = False
         self.t5_after: Dict[str, Any] = {}
         self.body_k1 = ""
+        self.gone: Dict[str, bool] = {}
 
     def _config(self) -> ShopifyConfig:
         return ShopifyConfig(store=contract.STORE, token=self._token, api_version=contract.API_VERSION,
@@ -306,7 +316,8 @@ class Run(_Session):
             self._s1()
             self._s2()
             self._s3()
-            self.residue_empty, self.no_order = self.residue_proof()
+            products_gone, self.no_order = self.residue_proof()
+            self.residue_empty = products_gone and self.gone == {"A": True, "B": True}
             self.verdict = "COMPLETED"
         except BaseException as exc:  # a refusal, an abort, an error, Ctrl-C: all go to the clean-up
             where = self.current.name if self.current else "-"
@@ -393,11 +404,13 @@ class Run(_Session):
                 item = n.get("inventoryItem") or {}
                 self.guard.bind(v_role, n.get("id"))
                 self.guard.bind(i_role, item.get("id"))
-                self.check(f"{size} sku", self.m.sku, n.get("sku"), n.get("sku") == self.m.sku)
+                self.require(f"{size} sku (the marker)", self.m.sku, n.get("sku"), n.get("sku") == self.m.sku)
                 self.check(f"{size} tracked", True, item.get("tracked"), item.get("tracked") is True)
-            for key, want in (("title", self.m.title), ("handle", self.m.handle), ("vendor", self.m.vendor),
+            # The marker is required: S2.13 / S3.14 delete A and B on it, as the clean-up does.
+            for key, want in (("title", self.m.title), ("vendor", self.m.vendor),
                               ("productType", self.m.product_type)):
-                self.check(key, want, product.get(key), product.get(key) == want)
+                self.require(f"{key} (the marker)", want, product.get(key), product.get(key) == want)
+            self.check("handle", self.m.handle, product.get("handle"), product.get("handle") == self.m.handle)
         with self.step("S1.2", "D13 A: 2 variants, SKU, DENY, tracked, levels exactly [P] active at 0"):
             self._expect_inventory(ops.read_variant_inventory(self.t, self.ids["A"]), ("A1", "A2"), ("I1", "I2"),
                                    ("L1", "L2"))
@@ -430,7 +443,7 @@ class Run(_Session):
             new = ((((self.guard.last_json() or {}).get("data") or {}).get("productDuplicate") or {})
                    .get("newProduct") or {})
             self.require("status", "DRAFT", new.get("status"), new.get("status") == "DRAFT")
-            self.check("title", self.m.dup_title, new.get("title"), new.get("title") == self.m.dup_title)
+            self.require("title (the marker)", self.m.dup_title, new.get("title"), new.get("title") == self.m.dup_title)
         with self.step("S2.2", "D13 B: levels [P] at 0"):
             inv_b = ops.read_variant_inventory(self.t, self.ids["B"])
             self._expect_inventory(inv_b, ("B1", "B2"), ("J1", "J2"), None)
@@ -438,9 +451,10 @@ class Run(_Session):
             self._expect_core(ops.get_product_core(self.t, self.ids["B"]), "DRAFT")
         with self.step("S2.4", "D3 B: deny_tracked_inputs, price 30.00, compare-at 1.00",
                        roots=("productVariantsBulkUpdate",)):
-            ops.product_variants_bulk_update(self.t, self.ids["B"],
-                                             ops.deny_tracked_inputs(inv_b, price="30.00", compareAtPrice="1.00"))
-            self.check("userErrors", [], [], True)
+            res = ops.product_variants_bulk_update(self.t, self.ids["B"],
+                                                   ops.deny_tracked_inputs(inv_b, price="30.00", compareAtPrice="1.00"))
+            echoed = ((res or {}).get("product") or {}).get("id")
+            self.check("the answer's product", self.ids["B"], echoed, echoed == self.ids["B"])
         with self.step("S2.5", "D2, D13 B: 30.00 / 1.00 on both; DENY, tracked"):
             variants_b = ops.get_product_variants(self.t, self.ids["B"])
             for v in variants_b:
@@ -450,9 +464,10 @@ class Run(_Session):
                                    None)
         with self.step("S2.6", "D3 B, the pricing shape {id, price, compareAtPrice: null}",
                        roots=("productVariantsBulkUpdate",)):
-            ops.product_variants_bulk_update(self.t, self.ids["B"], [
+            res = ops.product_variants_bulk_update(self.t, self.ids["B"], [
                 {"id": v["id"], "price": "30.00", "compareAtPrice": None} for v in variants_b])
-            self.check("userErrors", [], [], True)
+            echoed = ((res or {}).get("product") or {}).get("id")
+            self.check("the answer's product", self.ids["B"], echoed, echoed == self.ids["B"])
         with self.step("S2.7", "D2 B: compare-at null"):
             for v in ops.get_product_variants(self.t, self.ids["B"]):
                 prices = (v.get("price"), v.get("compareAtPrice"))
@@ -502,7 +517,7 @@ class Run(_Session):
             deleted = ops.product_delete(self.t, self.ids["B"])
             self.check("deletedProductId", self.ids["B"], deleted, deleted == self.ids["B"])
         with self.step("S2.14", "D19 B, D13 B, D12 J1: null each"):
-            self._expect_gone("B", "J1")
+            self.gone["B"] = self._expect_gone("B", "J1")
 
     # -- S3 -------------------------------------------------------------------------------------------
     def _s3(self) -> None:
@@ -530,14 +545,14 @@ class Run(_Session):
             second = self._transport()  # the second HTTP session — the same guard
             observed = None
             for attempt, key_name in enumerate(("K2", "K2.2", "K2.3"), 1):
-                live = self._cfq(self._level("I1"))
+                live = self._cfq(self._level("I1", via=second))  # also opens the second session's connection
                 body = ops.adjust_request(i1, P, 1, live, keys[key_name])
                 pair = self._pair((body, body), (self.t, second))
                 mid = self._level("I1")["available"]
                 self.check(f"attempt {attempt} ({key_name}): the pair's answers",
                            "one ok + one CONCURRENT, or ok + the cached result", pair, True)
                 self.check(f"attempt {attempt}: applied once", live + 1, mid, mid == live + 1)
-                if any(C_CONCURRENT in (a.get("codes") or []) for a in pair):
+                if any(_concurrent(a) for a in pair):
                     observed = attempt
                     self.sleep(contract.CONCURRENT_RESEND_S)
                     again = self._send(body)
@@ -630,7 +645,7 @@ class Run(_Session):
             deleted = ops.product_delete(self.t, self.ids["A"])
             self.check("deletedProductId", self.ids["A"], deleted, deleted == self.ids["A"])
         with self.step("S3.15", "D19 A, D13 A, D12 I1: null each"):
-            self._expect_gone("A", "I1")
+            self.gone["A"] = self._expect_gone("A", "I1")
         with self.step("S3.16", "T6: K1's stored body re-sent after A's deletion", roots=(ADJ,)):
             ans = self._send(self.body_k1)
             self.check("answer", "the cached result or INVALID_INVENTORY_ITEM", ans,
@@ -661,7 +676,7 @@ class Run(_Session):
                     self.require(f"{size} {role}", self.ids[role], gid, gid == self.ids[role])
                 else:
                     self.guard.bind(role, gid)
-            self.check(f"{size} sku", self.m.sku, v.get("sku"), v.get("sku") == self.m.sku)
+            self.require(f"{size} sku (the marker)", self.m.sku, v.get("sku"), v.get("sku") == self.m.sku)
             self.check(f"{size} inventoryPolicy", "DENY", v.get("inventoryPolicy"), v.get("inventoryPolicy") == "DENY")
             self.check(f"{size} tracked", True, v.get("tracked"), v.get("tracked") is True)
             levels = v.get("levels") or []
@@ -681,18 +696,19 @@ class Run(_Session):
             if l_roles is not None:
                 self.guard.bind(l_roles[k], lvl.get("level_id"))
 
-    def _expect_gone(self, product_role: str, item_role: str) -> None:
+    def _expect_gone(self, product_role: str, item_role: str) -> bool:
+        gone = True
         for label, read in (("D19", ops.get_product_core), ("D13", ops.read_variant_inventory)):
             try:
                 read(self.t, self.ids[product_role])
-                self.check(f"{label} {product_role}", "null (ProductNotFound)", "found", False)
+                gone = self.check(f"{label} {product_role}", "null (ProductNotFound)", "found", False) and gone
             except ops.ProductNotFound:
                 self.check(f"{label} {product_role}", "null (ProductNotFound)", "null", True)
         level = ops.read_level(self.t, self.ids[item_role], P)
-        self.check(f"D12 {item_role}", "item_found false", level, level["item_found"] is False)
+        return self.check(f"D12 {item_role}", "item_found false", level, level["item_found"] is False) and gone
 
-    def _level(self, item_role: str) -> Dict[str, Any]:
-        read = ops.read_level(self.t, self.ids[item_role], P)
+    def _level(self, item_role: str, via: Optional[ShopifyTransport] = None) -> Dict[str, Any]:
+        read = ops.read_level(via or self.t, self.ids[item_role], P)
         lvl = read["level"] or {}
         return {"found": read["item_found"], "present": read["level"] is not None, "id": lvl.get("id"),
                 "active": lvl.get("is_active"), "available": lvl.get("available"),
@@ -806,8 +822,10 @@ class Cleanup(_Session):
         self.log = RunLog(log_root, marker.run_id, fresh=False)
         self.known = list(known)
         self._transport_or_factory = (transport, factory)
+        self.mine: Set[str] = set()
         self.result: Dict[str, Any] = {"tag": self.log.tag, "candidates": [], "deleted": [], "absent": [],
-                                       "reported": [], "errors": [], "residue_empty": False, "no_order": None}
+                                       "reported": [], "errors": [], "left": [], "residue_empty": False,
+                                       "no_order": None}
 
     def execute(self) -> Dict[str, Any]:
         self.guard.enter_cleanup(self.log)
@@ -816,7 +834,8 @@ class Cleanup(_Session):
             transport, factory = self._transport_or_factory
             self.t = transport if transport is not None else self.guard.wrap(factory())
             from_log, unanswered = self._from_log()
-            candidates: Set[str] = set(self.known) | from_log
+            self.mine = set(self.known) | from_log
+            candidates: Set[str] = set(self.mine)
             title = "candidates: the run log, the SKU and title searches" + (
                 " — polled 60 s (a create sent without its answer)" if unanswered else "")
             with self.step("C.1", title):
@@ -831,7 +850,10 @@ class Cleanup(_Session):
                            roots=("productDelete",)):
                 for gid in sorted(candidates):
                     self._check_and_delete(gid)
-            self.result["residue_empty"], self.result["no_order"] = self.residue_proof()
+            with self.step("C.3", "this run's products read by id: null each (list §6, the null reads)"):
+                left = self._left()
+            products_gone, self.result["no_order"] = self.residue_proof()
+            self.result["residue_empty"] = products_gone and not left
         except BaseException as exc:  # recorded; the summary says what is left
             self.result["errors"].append(_why(exc))
         self.guard.close()
@@ -917,9 +939,12 @@ class Cleanup(_Session):
              and not (variants.get("pageInfo") or {}).get("hasNextPage")),
         ) if not ok]
         if failed:
+            if gid in self.mine:  # the log said it was this run's: it stays one to prove gone
+                self.result["errors"].append(f"{gid}: in the run log but fails the marker ({', '.join(failed)})")
             self.result["reported"].append({"id": gid, "title": product.get("title"), "failed": failed})
             self.check(gid, "this run's marker", f"REPORTED, never deleted: {', '.join(failed)} failed", True)
             return
+        self.mine.add(gid)
         try:
             self.guard.verify_for_delete(gid)
             deleted = ops.product_delete(self.t, gid)
@@ -929,6 +954,20 @@ class Cleanup(_Session):
             return
         (self.result["deleted"] if deleted == gid else self.result["errors"]).append(gid)
         self.check(gid, "deleted", deleted, deleted == gid)
+
+    def _left(self) -> List[str]:
+        """This run's products (the log's, the run's, the marker-verified) that a read
+        by id still finds — a search that lags cannot prove them gone."""
+        left: List[str] = []
+        for gid in sorted(self.mine):
+            try:
+                product: Any = self.t.graphql(docs.MARKER_READ, {"id": gid}).get("product")
+            except ShopifyTransportError as exc:
+                product = f"error: {exc}"
+            if not self.check(gid, "null", "null" if product is None else product, product is None):
+                left.append(gid)
+        self.result["left"] = left
+        return left
 
     def _write_summary(self) -> None:
         mine = [c for c in self.guard.calls if c.tag == self.log.tag]
@@ -946,7 +985,8 @@ class Cleanup(_Session):
               f"- Residue (S4.1–S4.3): **{'EMPTY' if res['residue_empty'] else 'NOT PROVEN'}**; "
               f"orders (S4.4): {res['no_order']}",
               f"- Candidates {res['candidates']}", f"- Deleted {res['deleted']}", f"- Absent {res['absent']}",
-              f"- Reported, never deleted: {res['reported']}", f"- Errors: {res['errors']}",
+              f"- Reported, never deleted: {res['reported']}", f"- Still read by id: {res['left']}",
+              f"- Errors: {res['errors']}",
               f"- Calls {totals['calls']} (mutations {totals['mutations']}); POSTs {totals['posts']}", "",
               "## Steps", ""]
         md += self._steps_md(by_seq)
@@ -957,7 +997,7 @@ class Cleanup(_Session):
 
 def run_cleanup(*, run_id: str, token: str, log_root: Path = DEFAULT_ROOT,
                 transport_factory: Callable[[ShopifyConfig], ShopifyTransport] = ShopifyTransport,
-                clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+                clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                 hooks: Optional[Dict[str, Callable[[Any], None]]] = None,
                 out: Callable[[str], None] = print) -> Dict[str, Any]:
     """``python -m f73_live cleanup --run-id <RUN_ID>`` (list §6: re-runnable, idempotent by state)."""

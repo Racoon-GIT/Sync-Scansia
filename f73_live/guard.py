@@ -139,7 +139,7 @@ class _ApprovalAdapter(BaseAdapter):
 
 
 class SendGuard:
-    def __init__(self, marker: contract.Marker, log: RunLog, *, clock: Callable[[], float] = time.monotonic,
+    def __init__(self, marker: contract.Marker, log: RunLog, *, clock: Callable[[], float] = time.time,
                  url: str = contract.GRAPHQL_URL) -> None:
         self.marker = marker
         self.log = log
@@ -274,6 +274,17 @@ class SendGuard:
 
         sess.post = guarded_post
         sess._f73_guarded = self
+        # A POST is the transport's own re-send only inside one transport call: each
+        # call starts with no "last post", so a deliberate re-send (T3b, T3e, T6) is a
+        # new call whatever the answer before it was.
+        for name in ("send_body", "_query"):
+            method = getattr(transport, name)
+
+            def scoped(body: str, _method: Callable[[str], Any] = method) -> Any:
+                self._local.last = None
+                return _method(body)
+
+            setattr(transport, name, scoped)
         return transport
 
     def _consume_approval(self, request: Any) -> None:

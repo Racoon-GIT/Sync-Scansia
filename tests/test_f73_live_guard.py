@@ -107,6 +107,10 @@ CASES = [
      r"productSet: the input is not list §3's"),
     ("c-duplicate-real", "S2.1", lambda r: ops.product_duplicate(r.t, REAL, r.m.dup_title),
      r"is not on the allow-list"),
+    ("c-duplicate-not-a", "S2.1",
+     lambda r: r.t.graphql(ops._PRODUCT_DUPLICATE, {"productId": r.ids["A1"], "newTitle": r.m.dup_title,
+                                                     "newStatus": "DRAFT"}),
+     r"productDuplicate: only A, to the DUP title, as DRAFT"),
     ("c-duplicate-active", "S2.1",
      lambda r: r.t.graphql(ops._PRODUCT_DUPLICATE, {"productId": r.ids["A"], "newTitle": r.m.dup_title,
                                                      "newStatus": "ACTIVE"}),
@@ -204,13 +208,13 @@ def test_t3d_second_session_alone_carrying_a_forbidden_shape_sends_neither(tmp_p
     code = run.execute()
     assert_stopped_and_clean(run, shop, code, attempts, "S3.4", r"Location/61184900001 .* is not on the allow-list")
     assert [x for x in shop.received if x.name == "D9" and x.variables["idempotencyKey"] == "key-K2"] == []
-    assert sorted(x.tag for x in shop.received if x.tag != 1) == []  # the second session sent nothing at all
+    assert [x.name for x in shop.received if x.tag == 2] == ["D12"]   # the second session: its before-read only
 
 
 def test_a_transport_resend_after_429_passes_the_same_check_and_is_not_a_new_call(tmp_path, attempts, monkeypatch):
     monkeypatch.setattr("backend.shopify.transport.time.sleep", lambda s: None)
     shop = LiveFakeShop()
-    shop.answer_429.add("D3")
+    shop.answer_429["D3"] = 1
     run, shop, code, _, _ = run_fake(tmp_path, shop)
     assert code == 0 and run.verdict == "COMPLETED"
     d3 = [c for c in run.guard.calls if c.doc == "D3"]
@@ -224,7 +228,7 @@ def test_a_resend_after_the_deadline_is_refused(tmp_path, attempts, monkeypatch)
     clock = FakeClock()
     monkeypatch.setattr("backend.shopify.transport.time.sleep", lambda s: clock.advance(901))
     shop = LiveFakeShop()
-    shop.answer_429.add("D3")
+    shop.answer_429["D3"] = 1
     run, shop, code, _, _ = run_fake(tmp_path, shop, clock=clock)
     assert_stopped_and_clean(run, shop, code, attempts, "S2.4", r"15 minutes elapsed since S1\.1")
     assert [x.name for x in shop.received].count("D3") == 1  # the 429'd one; its re-send never left
@@ -250,3 +254,46 @@ def test_after_an_abort_no_send_of_the_run_leaves(tmp_path, attempts):
     run, shop, code, _, _ = run_fake(tmp_path, hooks={"S2.4": abort_then_write})
     assert_stopped_and_clean(run, shop, code, attempts, "S2.4", r"the run is aborted \(injected abort\)")
     assert "D3" not in [x.name for x in shop.received]
+
+
+def test_the_barrier_holds_the_first_post_until_the_second_is_approved(tmp_path, attempts):
+    """T3d: neither POST of the pair leaves before both were approved."""
+    import threading
+    import time as _time
+
+    from backend.config import ShopifyConfig
+    from f73_live.guard import SendGuard
+    from f73_live.runlog import RunLog
+
+    shop = LiveFakeShop()
+    factory = make_factory(shop)
+    marker = contract.Marker("202610091200")
+    guard = SendGuard(marker, RunLog(tmp_path, marker.run_id, fresh=True))
+    config = ShopifyConfig(store=contract.STORE, token=TOKEN, api_version=contract.API_VERSION,
+                           promo_location_id=contract.PROMO)
+    t1, t2 = guard.wrap(factory(config)), guard.wrap(factory(config))
+    guard.arm_barrier(2)
+    first = threading.Thread(target=ops.get_locations, args=(t1,))
+    first.start()
+    _time.sleep(0.3)
+    assert shop.received == [] and first.is_alive()                     # approved, held at the barrier
+    second = threading.Thread(target=ops.get_locations, args=(t2,))
+    second.start()
+    first.join(5)
+    second.join(5)
+    assert sorted(x.tag for x in shop.received) == [1, 2]
+
+
+def test_a_deliberate_resend_after_the_transport_gave_up_is_a_new_call(tmp_path, attempts, monkeypatch):
+    """T3e's first send throttled until the transport gives up (5 x 429): its second,
+    deliberate send of the same body is a new call, not the transport's re-send."""
+    monkeypatch.setattr("backend.shopify.transport.time.sleep", lambda s: None)
+    run, shop, code, _, _ = run_fake(tmp_path, hooks={"S3.5": lambda r: r_shop(r).answer_429.update({"D9": 5})})
+    d9 = [c for c in run.guard.calls if c.step == "S3.5" and c.doc == "D9"]
+    assert [(c.resend, c.outcome) for c in d9] == [(False, "429"), (True, "429"), (True, "429"), (True, "429"),
+                                                   (True, "429"), (False, "ok")]
+    assert code == 0
+
+
+def r_shop(run):
+    return run.t.sess.adapters["https://"].inner.shop

@@ -75,11 +75,14 @@ query($first: Int!, $query: String!) {
   }
 }"""
 
-# list §6 step 2: the marker check before a clean-up delete. `pageInfo` added: with
-# more than five variants "every variant's SKU" cannot be read, and the check fails.
+# list §6 step 2: the marker check before a clean-up delete, and the clean-up's by-id
+# null read. `id` added: the guard allows a delete only of an id read in an answer of
+# this process. `pageInfo` added: with more than five variants "every variant's SKU"
+# cannot be read, and the check fails.
 MARKER_READ = """
 query($id: ID!) {
   product(id: $id) {
+    id
     title
     vendor
     variants(first: 5) {

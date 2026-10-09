@@ -41,6 +41,7 @@ CLEANUP_POLL_FOR_S = 60
 CONCURRENT_RESEND_S = 2.0    # T3d: F7's first back-off, ledger.CONCURRENT_BACKOFF_S[0] (ledger.py:93)
 NIGHT_START = (2, 45)        # list §5 "Window": never 02:45-05:30 Europe/Rome
 NIGHT_END = (5, 30)
+NIGHT_LEAD_MIN = 20          # a run (<= 15 min) plus its clean-up started 20 min before 02:45 could reach it
 
 # K1…K9 (list notation); T3d's attempts 2 and 3 need a new key each (list §2 T3d).
 KEY_NAMES = ("K1", "K2", "K2.2", "K2.3", "K3", "K4", "K5", "K6", "K7", "K8", "K9")

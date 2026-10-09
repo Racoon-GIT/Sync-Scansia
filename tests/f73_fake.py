@@ -47,6 +47,12 @@ ULTIMI_ARRIVI = "gid://shopify/Collection/77690241136"
 SHOP_CHANNEL = "gid://shopify/Publication/24094048001"
 
 
+class _TopLevel(Exception):
+    def __init__(self, code: str, field: str) -> None:
+        super().__init__(code)
+        self.code, self.field = code, field
+
+
 @dataclass
 class Received:
     name: str
@@ -87,9 +93,12 @@ class LiveFakeShop(FakeShop):
         self.activate_keeps_units = False
         self.deactivate_refuses = False
         self.lose_after: Set[str] = set()   # doc names: applied, then the answer is lost (once each)
-        self.answer_429: Set[str] = set()   # doc names: 429 once, nothing applied
+        self.answer_429: Counter = Counter()  # doc name → how many 429s it answers next, nothing applied
         self.orders: List[str] = []
         self.violations: List[str] = []
+        self.delete_refuses: Set[str] = set()   # product gids whose productDelete answers a userError
+        self.delete_noop: Set[str] = set()      # product gids whose productDelete answers success, deleting nothing
+        self.productset_vendor: Optional[str] = None   # the vendor productSet's answer reads (None: the input's)
         for i in range(3):
             p = self.product(f"Scarpa Outlet {i}", status="ACTIVE" if i else "DRAFT", outlet=True, sku=f"REAL{i}",
                              gid=f"gid://shopify/Product/90000000{i}")
@@ -126,10 +135,14 @@ class LiveFakeShop(FakeShop):
         headers = {"Content-Type": "application/json", "X-Request-Id": f"req-{len(self.received)}"}
         if self.version is not None:
             headers["X-Shopify-API-Version"] = self.version
-        if name in self.answer_429:
-            self.answer_429.discard(name)
+        if self.answer_429[name] > 0:
+            self.answer_429[name] -= 1
             return 429, {"errors": "Throttled"}, {**headers, "Retry-After": "1"}
-        data = getattr(self, "_h_" + name.replace(".", "_"))(variables, body.decode("utf-8"))
+        try:
+            data = getattr(self, "_h_" + name.replace(".", "_"))(variables, body.decode("utf-8"))
+        except _TopLevel as top:   # a top-level error: data null, the code in errors[].extensions
+            return 200, {"errors": [{"message": top.code, "extensions": {"code": top.code}}],
+                         "data": {top.field: None}}, headers
         cost = {"requestedQueryCost": 10, "actualQueryCost": 10,
                 "throttleStatus": {"maximumAvailable": 2000.0, "currentlyAvailable": 1990.0, "restoreRate": 100.0}}
         if name in self.lose_after:
@@ -140,6 +153,8 @@ class LiveFakeShop(FakeShop):
     # -- idempotency, as the 2026-10 docs state it -------------------------------------------------------
     def _keyed(self, key: str, body: Optional[str], fn: Callable[[], Dict[str, Any]], field: str) -> Dict[str, Any]:
         self.key_hits[key] += 1
+        if self.key_policy.get(key) == "concurrent_toplevel" and self.key_hits[key] == 2:
+            raise _TopLevel("IDEMPOTENCY_CONCURRENT_REQUEST", field)
         if self.key_policy.get(key) == "concurrent_second" and self.key_hits[key] == 2:
             return {field: {"userErrors": [{"field": None, "message": "in progress",
                                             "code": "IDEMPOTENCY_CONCURRENT_REQUEST"}]}}
@@ -226,6 +241,10 @@ class LiveFakeShop(FakeShop):
 
     def _h_D14(self, v: Dict[str, Any], body: str) -> Dict[str, Any]:
         gid = v["input"]["id"]
+        if gid in self.delete_noop and gid in self.products:
+            return {"productDelete": {"deletedProductId": gid, "userErrors": []}}
+        if gid in self.delete_refuses:
+            return {"productDelete": {"deletedProductId": None, "userErrors": [{"field": ["id"], "message": "busy"}]}}
         p = self.products.get(gid)
         out = self._delete(v, body)
         if p is not None:
@@ -280,12 +299,13 @@ class LiveFakeShop(FakeShop):
             for q in row["inventoryQuantities"]:
                 self.levels[(item, q["locationId"])] = Level(self._id("InventoryLevel"), True, q["quantity"], 0, q["quantity"])
         self.products[gid] = Product(gid, inp["title"], inp["status"], variants, outlet_member=False, handle=inp["handle"])
-        self.meta[gid] = {"vendor": inp["vendor"], "productType": inp["productType"], "collections": [],
+        vendor = self.productset_vendor or inp["vendor"]
+        self.meta[gid] = {"vendor": vendor, "productType": inp["productType"], "collections": [],
                           "publications": set(), "media": []}
         self.visible_from[gid] = self.searches + 1 + self.index_lag
         return {"productSet": {"product": {
             "id": gid, "title": inp["title"], "handle": inp["handle"], "status": inp["status"],
-            "vendor": inp["vendor"], "productType": inp["productType"],
+            "vendor": vendor, "productType": inp["productType"],
             "variants": {"nodes": [{"id": x.id, "title": x.title, "sku": x.sku,
                                     "inventoryItem": {"id": x.item, "tracked": x.tracked}} for x in variants]}},
             "userErrors": []}}
@@ -322,7 +342,9 @@ class LiveFakeShop(FakeShop):
         p = self.products.get(v["id"])
         if p is None:
             return {"product": None}
-        return {"product": {"title": p.title, "vendor": self.meta.get(p.gid, {}).get("vendor"),
+        selects_id = "product(id: $id) {\n    id\n" in json.loads(body)["query"]   # answer what is selected
+        return {"product": {**({"id": p.gid} if selects_id else {}), "title": p.title,
+                            "vendor": self.meta.get(p.gid, {}).get("vendor"),
                             "variants": {"pageInfo": {"hasNextPage": len(p.variants) > 5},
                                          "nodes": [{"sku": x.sku} for x in p.variants[:5]]}}}
 

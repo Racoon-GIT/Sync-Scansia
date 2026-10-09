@@ -13,6 +13,7 @@ NOT proven — re-run ``cleanup --run-id``.
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -54,6 +55,17 @@ def read_token(path: Path, var: str = TOKEN_VAR) -> str:
     return token
 
 
+def stop_on_signals() -> None:
+    """SIGTERM and SIGHUP (a tool's timeout, a closed terminal) raise KeyboardInterrupt
+    in the main thread, so the run still goes to its clean-up. SIGKILL cannot be
+    caught: then ``cleanup --run-id`` (the run log names RUN_ID)."""
+    def interrupt(signum: int, frame: object) -> None:
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> None:  # type: ignore[override]
         self.print_usage(sys.stderr)
@@ -90,6 +102,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     from f73_live.runner import Refused, Run, run_cleanup
 
+    stop_on_signals()
     try:
         if args.cmd == "run":
             return Run(token=token, log_root=args.log_root).execute()
