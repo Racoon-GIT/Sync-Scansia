@@ -418,19 +418,29 @@ def no_run(monkeypatch):
 
 
 def test_run_refuses_without_live(token_file, no_run, capsys):
-    assert cli.main(["run", "--token-file", str(token_file)]) == 1
+    assert cli.main(["run", "--list", "f73", "--token-file", str(token_file)]) == 1
     assert no_run == [] and "--live is required" in capsys.readouterr().out
 
 
 def test_run_refuses_without_a_token_file(no_run, capsys):
-    assert cli.main(["run", "--live"]) == 1
+    assert cli.main(["run", "--list", "f73", "--live"]) == 1
     assert no_run == [] and "--token-file is required" in capsys.readouterr().out
 
 
 def test_cleanup_needs_its_run_id(token_file, no_run, capsys):
     with pytest.raises(SystemExit) as exc:
-        cli.main(["cleanup", "--live", "--token-file", str(token_file)])
+        cli.main(["cleanup", "--list", "f73", "--live", "--token-file", str(token_file)])
     assert exc.value.code == 1 and no_run == []
+
+
+def test_there_is_no_default_list_so_a_command_without_one_is_refused(token_file, no_run, capsys):
+    """Re-pinned runner, two lists: the list-less command of list 1 ("python -m f73_live run --live ...")
+    would be a silent default, so it is refused, nothing run."""
+    for argv in (["run", "--live", "--token-file", str(token_file)],
+                 ["cleanup", "--run-id", RUN_ID, "--live", "--token-file", str(token_file)]):
+        assert cli.main(argv) == 1
+        assert "--list is required" in capsys.readouterr().out
+    assert no_run == []
 
 
 @pytest.mark.parametrize("content,why", [
@@ -442,7 +452,7 @@ def test_cleanup_needs_its_run_id(token_file, no_run, capsys):
 def test_a_bad_token_file_refuses_without_quoting_it(tmp_path, no_run, capsys, content, why):
     f = tmp_path / "t.env"
     f.write_text("SECRET_PASSWORD=hunter2-not-printed\n" + content)
-    assert cli.main(["run", "--live", "--token-file", str(f)]) == 1
+    assert cli.main(["run", "--list", "f73", "--live", "--token-file", str(f)]) == 1
     out = capsys.readouterr().out
     assert why in out and "hunter2" not in out and no_run == []
 
@@ -457,6 +467,8 @@ def test_the_token_is_read_off_its_line_only(token_file, tmp_path):
 
 
 def test_run_and_cleanup_start_with_both_flags(token_file, no_run, tmp_path):
-    assert cli.main(["run", "--live", "--token-file", str(token_file), "--log-root", str(tmp_path)]) == 0
-    assert cli.main(["cleanup", "--live", "--token-file", str(token_file), "--run-id", RUN_ID]) == 0
+    assert cli.main(["run", "--list", "f73", "--live", "--token-file", str(token_file),
+                     "--log-root", str(tmp_path)]) == 0
+    assert cli.main(["cleanup", "--list", "f73", "--live", "--token-file", str(token_file),
+                     "--run-id", RUN_ID]) == 0
     assert no_run == ["run", "cleanup"]

@@ -13,6 +13,12 @@ F7's documents are IMPORTED from ``backend.shopify.ops`` / ``backend.services.re
 in :mod:`f73_live.documents`, each defined once. No file of the app is changed:
 the guard wraps the live transport instance at run time.
 
-Entry points (``python -m f73_live``): ``run`` and ``cleanup --run-id <RUN_ID>``,
-both refusing to start without ``--live`` and an explicit ``--token-file``.
+Two lists share this machinery (log, send guard, transport wiring, budgets, deadline, clean-up,
+residue proof): list 1 (``--list f73``: ``runner.Run``, the guard's ``LIST1`` policy) and list 2
+(``--list fixes``: ``check_fixes.FixesRun``, ``docs/f7.3-fixes-live-check.md``, the ``FIXES`` policy).
+
+Entry points (``python -m f73_live``): ``run --list <f73|fixes>`` and
+``cleanup --list <f73|fixes> --run-id <RUN_ID>``, all refusing to start without ``--list`` (there is
+no default list), ``--live`` and an explicit ``--token-file``. Offline, against the fake store:
+``python -m tests.f73_fake --list <f73|fixes> --log-root <dir>``.
 """

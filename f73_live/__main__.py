@@ -1,7 +1,12 @@
-"""``python -m f73_live run --live --token-file <path>``
-``python -m f73_live cleanup --run-id <RUN_ID> --live --token-file <path>``
+"""``python -m f73_live run --list {f73,fixes} --live --token-file <path>``
+``python -m f73_live cleanup --list {f73,fixes} --run-id <RUN_ID> --live --token-file <path>``
 
-Both refuse to start without ``--live`` and an explicit ``--token-file`` (no
+``--list`` names the list: ``f73`` is list 1 (``docs/f7.3-live-tests.md``, run 202610091404),
+``fixes`` is list 2 (``docs/f7.3-fixes-live-check.md``). It has NO default — a command without it
+is refused, nothing sent — so no run can start on the wrong list; it may stand before the
+subcommand (``python -m f73_live --list fixes run …``) or after it, but not differ between them.
+
+Every command refuses to start without ``--live`` and an explicit ``--token-file`` (no
 default path, brief addition 5). The token is read from that file's
 ``SHOPIFY_ADMIN_TOKEN`` line only and goes only into the transport's session
 header; no message here ever prints it, a line of the file, or its length.
@@ -19,6 +24,7 @@ from pathlib import Path
 from typing import List, Optional
 
 TOKEN_VAR = "SHOPIFY_ADMIN_TOKEN"
+LISTS = ("f73", "fixes")
 
 
 class TokenFileError(RuntimeError):
@@ -76,10 +82,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     from f73_live.runlog import DEFAULT_ROOT
 
     parser = _Parser(prog="python -m f73_live",
-                     description="F7.3 live write tests (docs/f7.3-live-tests.md @18411fd, D45).")
+                     description="F7.3 live write tests: list 1 (docs/f7.3-live-tests.md @18411fd, D45, "
+                                 "--list f73) and list 2 (docs/f7.3-fixes-live-check.md, D49, --list fixes).")
+    list_help = "required, no default: f73 = list 1, fixes = list 2"
+    parser.add_argument("--list", dest="list_top", choices=LISTS, default=None, help=list_help)
     sub = parser.add_subparsers(dest="cmd", required=True, parser_class=_Parser)
     for name in ("run", "cleanup"):
         cmd = sub.add_parser(name, help="the run (list §5)" if name == "run" else "the clean-up (list §6)")
+        cmd.add_argument("--list", dest="list_sub", choices=LISTS, default=None, help=list_help)
         cmd.add_argument("--live", action="store_true", help="required: this calls the live store")
         cmd.add_argument("--token-file", type=Path, default=None,
                          help=f"required, no default: the dotenv file whose {TOKEN_VAR} line is the token")
@@ -87,6 +97,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         if name == "cleanup":
             cmd.add_argument("--run-id", required=True, help="the run's RUN_ID (UTC yyyymmddHHMM)")
     args = parser.parse_args(argv)
+    named = {x for x in (args.list_top, args.list_sub) if x is not None}
+    if not named:
+        print("refused: --list is required (f73 = list 1, fixes = list 2; there is no default); nothing sent")
+        return 1
+    if len(named) > 1:
+        print(f"refused: --list names {sorted(named)}: one list per command; nothing sent")
+        return 1
+    list_name = named.pop()
     if not args.live:
         print("refused: --live is required (this command calls the live store); nothing sent")
         return 1
@@ -104,9 +122,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     stop_on_signals()
     try:
-        if args.cmd == "run":
-            return Run(token=token, log_root=args.log_root).execute()
-        result = run_cleanup(run_id=args.run_id, token=token, log_root=args.log_root)
+        if list_name == "fixes":
+            from f73_live.check_fixes import FixesRun, run_fixes_cleanup
+
+            if args.cmd == "run":
+                return FixesRun(token=token, log_root=args.log_root).execute()
+            result = run_fixes_cleanup(run_id=args.run_id, token=token, log_root=args.log_root)
+        else:
+            if args.cmd == "run":
+                return Run(token=token, log_root=args.log_root).execute()
+            result = run_cleanup(run_id=args.run_id, token=token, log_root=args.log_root)
         return 0 if result["residue_empty"] else 3
     except Refused as exc:
         print(f"refused: {exc}; nothing sent")

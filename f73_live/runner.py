@@ -28,7 +28,7 @@ from backend.shopify.transport import ShopifyTransport, ShopifyTransportError, r
 
 from f73_live import contract
 from f73_live import documents as docs
-from f73_live.guard import LIVE_STATUSES, RunStop, SendGuard
+from f73_live.guard import LIST1, LIVE_STATUSES, Policy, RunStop, SendGuard
 from f73_live.runlog import DEFAULT_ROOT, RunLog, run_dir
 
 P = contract.PROMO
@@ -130,6 +130,8 @@ class StepRecord:
 class _Session:
     """What the run and the clean-up share: steps, checks, the residue proof."""
 
+    RESIDUE_PREFIX = "S4"          # list 1's S4.1-S4.4; list 2's residue proof is S8.1-S8.4
+
     guard: SendGuard
     t: ShopifyTransport
     log: RunLog
@@ -191,9 +193,10 @@ class _Session:
             self.guard.stop(f"{self.current.name}: {label}: expected {_short(expected, 80)}, read {_short(read, 80)}")
 
     def residue_proof(self) -> Tuple[bool, Optional[bool]]:
-        """S4.1–S4.4 (list §6): ``(no product of this run left, no order)``."""
+        """S4.1–S4.4 (list §6; S8.1–S8.4 in list 2): ``(no product of this run left, no order)``."""
         sku = self.m.sku
-        with self.step("S4.1", "D20 sku:<SKU>: 0 edges (polled 5 s, <= 6 tries)"):
+        pre = self.RESIDUE_PREFIX
+        with self.step(f"{pre}.1", "D20 sku:<SKU>: 0 edges (polled 5 s, <= 6 tries)"):
             edges: Any = None
             for i in range(contract.SEARCH_TRIES):
                 if i:
@@ -207,9 +210,10 @@ class _Session:
                     break
             products_gone = self.check("edges", 0, edges, edges == 0)
         searches = (
-            ("S4.2", "productVariants sku:<SKU>: 0", docs.VARIANTS_BY_SKU, f"sku:{sku}", "productVariants"),
-            ("S4.3", "products title:ZZ-F73-LIVETEST*: 0", docs.PRODUCTS_BY_TITLE, contract.TITLE_SEARCH, "products"),
-            ("S4.4", "orders sku:<SKU>: 0", docs.ORDERS_BY_SKU, f"sku:{sku}", "orders"),
+            (f"{pre}.2", "productVariants sku:<SKU>: 0", docs.VARIANTS_BY_SKU, f"sku:{sku}", "productVariants"),
+            (f"{pre}.3", "products title:ZZ-F73-LIVETEST*: 0", docs.PRODUCTS_BY_TITLE, contract.TITLE_SEARCH,
+             "products"),
+            (f"{pre}.4", "orders sku:<SKU>: 0", docs.ORDERS_BY_SKU, f"sku:{sku}", "orders"),
         )
         no_order: Optional[bool] = None
         for name, title, doc, query, root in searches:
@@ -219,7 +223,7 @@ class _Session:
                 except ShopifyTransportError as exc:
                     nodes = f"error: {exc}"
                 ok = self.check(root, [], nodes, nodes == [])
-            if name == "S4.4":
+            if name == f"{pre}.4":
                 no_order = ok if isinstance(nodes, list) else None
             else:
                 products_gone = products_gone and ok
@@ -257,7 +261,15 @@ class _Session:
 
 
 class Run(_Session):
-    """``python -m f73_live run``: list §5's table, in order; on any abort, §6."""
+    """``python -m f73_live run --list f73``: list §5's table, in order; on any abort, §6.
+
+    The attributes below are the plan: :class:`f73_live.check_fixes.FixesRun` (list 2) overrides
+    them and :meth:`_steps`, and nothing else of the machinery (log, guard, transport, clean-up)."""
+
+    LIST = "f73"
+    KEY_NAMES: Sequence[str] = contract.KEY_NAMES
+    POLICY: Policy = LIST1
+    CONTRACT = "docs/f7.3-live-tests.md @18411fd (sha256 0de41932…)"
 
     def __init__(self, *, token: str, log_root: Path = DEFAULT_ROOT,
                  transport_factory: Callable[[ShopifyConfig], ShopifyTransport] = ShopifyTransport,
@@ -296,27 +308,25 @@ class Run(_Session):
         self.m = contract.Marker(self.run_id)
         if run_dir(self.log_root, self.run_id).exists():
             raise Refused(f"RUN_ID {self.run_id} has a log already: wait for the next minute")
-        self.keys = {name: self.new_key(name) for name in contract.KEY_NAMES}
+        self.keys = {name: self.new_key(name) for name in self.KEY_NAMES}
         if len(set(self.keys.values())) != len(self.keys):
             raise Refused("two idempotency keys are equal")
         self.log = RunLog(self.log_root, self.run_id, fresh=True)
         self.log.write_json("header.json", {
             "run_id": self.run_id, "started_utc": now.isoformat(), "store": contract.STORE,
-            "api_version": contract.API_VERSION, "promo": P, "online_store": OS,
+            "api_version": contract.API_VERSION, "promo": P,
+            **({"online_store": OS} if "OS" in self.POLICY.allow_roles else {}),
             "marker": {"title": self.m.title, "dup_title": self.m.dup_title, "sku": self.m.sku,
                        "handle": self.m.handle, "vendor": self.m.vendor, "product_type": self.m.product_type},
             "keys": self.keys, "code": _code_revision(), "code_pins": contract.CODE_PINS,
-            "contract": "docs/f7.3-live-tests.md @18411fd (sha256 0de41932…)",
+            "contract": self.CONTRACT, "list": self.LIST, **self._header_extra(),
         })
-        self.guard = SendGuard(self.m, self.log, clock=self.clock)
+        self.guard = SendGuard(self.m, self.log, clock=self.clock, policy=self.POLICY)
         self.guard.keys = set(self.keys.values())
         self.out(f"RUN_ID {self.run_id} — log {self.log.dir}")
         try:
             self.t = self._transport()
-            self._s0()
-            self._s1()
-            self._s2()
-            self._s3()
+            self._steps()
             products_gone, self.no_order = self.residue_proof()
             self.residue_empty = products_gone and self.gone == {"A": True, "B": True}
             self.verdict = "COMPLETED"
@@ -330,7 +340,8 @@ class Run(_Session):
             self.cleanup = Cleanup(guard=self.guard, transport=getattr(self, "t", None), log_root=self.log_root,
                                    marker=self.m, sleep=self.sleep, out=self.out, hooks=self.hooks,
                                    known=[self.ids[r] for r in ("A", "B") if r in self.ids],
-                                   factory=lambda: self.factory(self._config()))
+                                   factory=lambda: self.factory(self._config()),
+                                   residue_prefix=self.RESIDUE_PREFIX)
             result = self.cleanup.execute()
             residue = result["residue_empty"]
             self.no_order = result.get("no_order", self.no_order)
@@ -343,6 +354,17 @@ class Run(_Session):
         if self.verdict == "COMPLETED" and residue:
             return 0
         return 2 if residue else 3
+
+    def _header_extra(self) -> Dict[str, Any]:
+        """What a plan adds to header.json (list 1: nothing)."""
+        return {}
+
+    def _steps(self) -> None:
+        """The plan's steps, in order (list 1: list §5's table)."""
+        self._s0()
+        self._s1()
+        self._s2()
+        self._s3()
 
     # -- S0 -------------------------------------------------------------------------------------------
     def _s0(self) -> None:
@@ -388,30 +410,7 @@ class Run(_Session):
     # -- S1 -------------------------------------------------------------------------------------------
     def _s1(self) -> None:
         with self.step("S1.1", "test-only productSet: A, DRAFT, Promo only", roots=("productSet",)):
-            data = self.t.graphql(docs.PRODUCT_SET, {"input": contract.product_set_input(self.m, P)})
-            payload = data.get("productSet") or {}
-            product = payload.get("product") or {}
-            if product.get("id"):
-                self.guard.bind("A", product["id"])  # on the log at once
-            self.require("userErrors", [], payload.get("userErrors"), not payload.get("userErrors"))
-            self.require("product", "created", product.get("id"), bool(product.get("id")))
-            self.require("status", "DRAFT", product.get("status"), product.get("status") == "DRAFT")
-            nodes = (product.get("variants") or {}).get("nodes") or []
-            by = {n.get("title"): n for n in nodes}
-            self.require("variants", ["F73-1", "F73-2"], sorted(str(k) for k in by),
-                         len(nodes) == 2 and set(by) == {"F73-1", "F73-2"})
-            for size, v_role, i_role in (("F73-1", "A1", "I1"), ("F73-2", "A2", "I2")):
-                n = by[size]
-                item = n.get("inventoryItem") or {}
-                self.guard.bind(v_role, n.get("id"))
-                self.guard.bind(i_role, item.get("id"))
-                self.require(f"{size} sku (the marker)", self.m.sku, n.get("sku"), n.get("sku") == self.m.sku)
-                self.check(f"{size} tracked", True, item.get("tracked"), item.get("tracked") is True)
-            # The marker is required: S2.13 / S3.14 delete A and B on it, as the clean-up does.
-            for key, want in (("title", self.m.title), ("vendor", self.m.vendor),
-                              ("productType", self.m.product_type)):
-                self.require(f"{key} (the marker)", want, product.get(key), product.get(key) == want)
-            self.check("handle", self.m.handle, product.get("handle"), product.get("handle") == self.m.handle)
+            self._create_a(contract.product_set_input(self.m, P))
         with self.step("S1.2", "D13 A: 2 variants, SKU, DENY, tracked, levels exactly [P] active at 0"):
             self._expect_inventory(ops.read_variant_inventory(self.t, self.ids["A"]), ("A1", "A2"), ("I1", "I2"),
                                    ("L1", "L2"))
@@ -436,6 +435,34 @@ class Run(_Session):
         with self.step("S1.7", "D6 A: media []"):
             media = ops.get_product_media(self.t, self.ids["A"])
             self.check("media", [], media, media == [])
+
+    def _create_a(self, inp: Dict[str, Any]) -> None:
+        """S1.1's send and checks, for both plans: ``A`` created with the marker, DRAFT, two
+        variants, its ids bound at once."""
+        data = self.t.graphql(docs.PRODUCT_SET, {"input": inp})
+        payload = data.get("productSet") or {}
+        product = payload.get("product") or {}
+        if product.get("id"):
+            self.guard.bind("A", product["id"])  # on the log at once
+        self.require("userErrors", [], payload.get("userErrors"), not payload.get("userErrors"))
+        self.require("product", "created", product.get("id"), bool(product.get("id")))
+        self.require("status", "DRAFT", product.get("status"), product.get("status") == "DRAFT")
+        nodes = (product.get("variants") or {}).get("nodes") or []
+        by = {n.get("title"): n for n in nodes}
+        self.require("variants", ["F73-1", "F73-2"], sorted(str(k) for k in by),
+                     len(nodes) == 2 and set(by) == {"F73-1", "F73-2"})
+        for size, v_role, i_role in (("F73-1", "A1", "I1"), ("F73-2", "A2", "I2")):
+            n = by[size]
+            item = n.get("inventoryItem") or {}
+            self.guard.bind(v_role, n.get("id"))
+            self.guard.bind(i_role, item.get("id"))
+            self.require(f"{size} sku (the marker)", self.m.sku, n.get("sku"), n.get("sku") == self.m.sku)
+            self.check(f"{size} tracked", True, item.get("tracked"), item.get("tracked") is True)
+        # The marker is required: S2.13 / S3.14 delete A and B on it, as the clean-up does.
+        for key, want in (("title", self.m.title), ("vendor", self.m.vendor),
+                          ("productType", self.m.product_type)):
+            self.require(f"{key} (the marker)", want, product.get(key), product.get(key) == want)
+        self.check("handle", self.m.handle, product.get("handle"), product.get("handle") == self.m.handle)
 
     # -- S2 -------------------------------------------------------------------------------------------
     def _s2(self) -> None:
@@ -661,7 +688,8 @@ class Run(_Session):
         return pub
 
     def _expect_core(self, core: Dict[str, Any], status: str) -> None:
-        self.require("status", "DRAFT or ARCHIVED", core.get("status"), core.get("status") in LIVE_STATUSES)
+        allowed = self.guard.policy.live_statuses
+        self.require("status", " or ".join(allowed), core.get("status"), core.get("status") in allowed)
         self.check("status", status, core.get("status"), core.get("status") == status)
         cols = [f"{c.get('id')} ({c.get('handle')})" for c in core.get("collections") or []]
         self.require("collections", [], cols, not cols)
@@ -709,8 +737,9 @@ class Run(_Session):
         level = ops.read_level(self.t, self.ids[item_role], P)
         return self.check(f"D12 {item_role}", "item_found false", level, level["item_found"] is False) and gone
 
-    def _level(self, item_role: str, via: Optional[ShopifyTransport] = None) -> Dict[str, Any]:
-        read = ops.read_level(via or self.t, self.ids[item_role], P)
+    def _level(self, item_role: str, via: Optional[ShopifyTransport] = None,
+               loc: Optional[str] = None) -> Dict[str, Any]:
+        read = ops.read_level(via or self.t, self.ids[item_role], loc or P)
         lvl = read["level"] or {}
         return {"found": read["item_found"], "present": read["level"] is not None, "id": lvl.get("id"),
                 "active": lvl.get("is_active"), "available": lvl.get("available"),
@@ -817,8 +846,9 @@ class Cleanup(_Session):
     def __init__(self, *, guard: SendGuard, transport: Optional[ShopifyTransport], log_root: Path,
                  marker: contract.Marker, sleep: Callable[[float], None], out: Callable[[str], None],
                  known: Sequence[str] = (), hooks: Optional[Dict[str, Callable[[Any], None]]] = None,
-                 factory: Optional[Callable[[], ShopifyTransport]] = None) -> None:
+                 factory: Optional[Callable[[], ShopifyTransport]] = None, residue_prefix: str = "S4") -> None:
         super().__init__(out=out, sleep=sleep, hooks=hooks)
+        self.RESIDUE_PREFIX = residue_prefix
         self.guard = guard
         self.m = marker
         self.log = RunLog(log_root, marker.run_id, fresh=False)
@@ -984,8 +1014,9 @@ class Cleanup(_Session):
             "findings": self.guard.findings})
         res = self.result
         md = [f"# F7.3 clean-up {self.log.tag} of RUN_ID {self.m.run_id}", "",
-              f"- Residue (S4.1–S4.3): **{'EMPTY' if res['residue_empty'] else 'NOT PROVEN'}**; "
-              f"orders (S4.4): {res['no_order']}",
+              f"- Residue ({self.RESIDUE_PREFIX}.1–{self.RESIDUE_PREFIX}.3): "
+              f"**{'EMPTY' if res['residue_empty'] else 'NOT PROVEN'}**; "
+              f"orders ({self.RESIDUE_PREFIX}.4): {res['no_order']}",
               f"- Candidates {res['candidates']}", f"- Deleted {res['deleted']}", f"- Absent {res['absent']}",
               f"- Reported, never deleted: {res['reported']}", f"- Still read by id: {res['left']}",
               f"- Errors: {res['errors']}",
@@ -1001,15 +1032,26 @@ def run_cleanup(*, run_id: str, token: str, log_root: Path = DEFAULT_ROOT,
                 transport_factory: Callable[[ShopifyConfig], ShopifyTransport] = ShopifyTransport,
                 clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                 hooks: Optional[Dict[str, Callable[[Any], None]]] = None,
-                out: Callable[[str], None] = print) -> Dict[str, Any]:
-    """``python -m f73_live cleanup --run-id <RUN_ID>`` (list §6: re-runnable, idempotent by state)."""
+                out: Callable[[str], None] = print, policy: Policy = LIST1,
+                residue_prefix: str = "S4") -> Dict[str, Any]:
+    """``python -m f73_live cleanup --list <list> --run-id <RUN_ID>`` (list §6: re-runnable, idempotent
+    by state). ``policy`` and ``residue_prefix`` are the plan's (list 2: ``FIXES``, ``S8``). A run log
+    that names another list refuses: the clean-up of one list is not the other's."""
     if not _RUN_ID.match(run_id or ""):
         raise Refused("--run-id must be the run's 12-digit UTC yyyymmddHHMM")
     preflight(None)  # the code pins; no time window for a clean-up
+    header = run_dir(Path(log_root), run_id) / "header.json"
+    if header.is_file():
+        try:
+            logged = (json.loads(header.read_text(encoding="utf-8")) or {}).get("list", "f73")  # list 1 predates the key
+        except (OSError, ValueError, AttributeError):
+            logged = None
+        if logged is not None and logged != policy.name:
+            raise Refused(f"the run log of {run_id} is list {logged!r}, not {policy.name!r}")
     marker = contract.Marker(run_id)
     config = ShopifyConfig(store=contract.STORE, token=token, api_version=contract.API_VERSION,
                            promo_location_id=P)
     cleanup = Cleanup(guard=None, transport=None, log_root=log_root, marker=marker, sleep=sleep,  # type: ignore[arg-type]
-                      out=out, hooks=hooks, factory=lambda: transport_factory(config))
-    cleanup.guard = SendGuard(marker, cleanup.log, clock=clock)
+                      out=out, hooks=hooks, factory=lambda: transport_factory(config), residue_prefix=residue_prefix)
+    cleanup.guard = SendGuard(marker, cleanup.log, clock=clock, policy=policy)
     return cleanup.execute()

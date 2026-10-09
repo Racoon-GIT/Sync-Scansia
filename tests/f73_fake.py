@@ -13,6 +13,14 @@ run's. :func:`no_network` (autouse in the f73 test modules) makes the real
 fake: inventory levels, idempotency, products) with the run's test-only documents,
 the real Promo / Online Store ids, a search index that lags, and switches for the
 answers the list leaves open (T3d's CONCURRENT, T4, T5, the activation's units).
+
+:class:`FixesFakeShop` is the store as list 2 (``docs/f7.3-fixes-live-check.md``) meets it:
+Magazzino (the real id) beside Promo, levels at Magazzino, the store's two refusals of run
+202610091404 (R053: ``available`` with ``onHand``; R061: an item's last active level), the media
+and job models of C1 (a ``productSet`` with ``files`` → PROCESSING, then READY; D1 with
+``includeImages`` → an ``imageJob`` not done, ``job(id:)`` done after N polls, the copy), and a
+switch for every answer the list leaves open (C2–C5). ``python -m tests.f73_fake --list fixes
+--log-root <dir>`` runs a whole list against it and prints where its summary is.
 """
 from __future__ import annotations
 
@@ -32,6 +40,7 @@ from requests.structures import CaseInsensitiveDict
 
 from backend.shopify.transport import ShopifyTransport
 from f73_live import contract
+from f73_live.check_fixes import FixesRun, run_fixes_cleanup
 from f73_live.documents import DOCUMENTS
 from f73_live.runner import Run, run_cleanup
 from tests.fake_shop import FakeShop, Level, Product, Variant
@@ -41,7 +50,9 @@ NOW = datetime(2026, 10, 9, 12, 0, tzinfo=timezone.utc)   # 14:00 Europe/Rome
 RUN_ID = "202610091200"
 P = contract.PROMO
 OS = contract.ONLINE_STORE
-MAG = "gid://shopify/Location/61184900001"
+M = contract.MAGAZZINO                                    # list 2's Magazzino: the real id
+CDN = "https://cdn.shopify.com/s/files/1/0001/0001/files/"
+MAG = "gid://shopify/Location/61184900001"                # list 1's synthetic "Magazzino": a location it never writes
 ABB = "gid://shopify/Location/61184900002"
 ULTIMI_ARRIVI = "gid://shopify/Collection/77690241136"
 SHOP_CHANNEL = "gid://shopify/Publication/24094048001"
@@ -159,6 +170,17 @@ class LiveFakeShop(FakeShop):
         if self.key_policy.get(key) == "concurrent_second" and self.key_hits[key] == 2:
             return {field: {"userErrors": [{"field": None, "message": "in progress",
                                             "code": "IDEMPOTENCY_CONCURRENT_REQUEST"}]}}
+        policy = self.key_policy.get(key)
+        if key in self.keys and self.key_hits[key] >= 2 and policy in ("resend_stale", "resend_error", "resend_applied"):
+            # list 2 C5: what the store answers when KA's stored body comes again — the open question
+            if policy == "resend_stale":
+                return {field: {"userErrors": [{"field": None, "message": "stale", "code": "CHANGE_FROM_QUANTITY_STALE"}]}}
+            if policy == "resend_error":
+                return {field: {"userErrors": [{"field": None, "message": "the key was used before",
+                                                "code": "IDEMPOTENCY_KEY_PARAMETER_MISMATCH"}]}}
+            answer = fn()                                        # resend_applied: the key is not honoured
+            self.keys[key] = (body or "", copy.deepcopy(answer))
+            return answer
         if key in self.keys:
             fingerprint, answer = self.keys[key]
             if fingerprint != (body or ""):
@@ -362,6 +384,134 @@ class LiveFakeShop(FakeShop):
         return {"orders": {"nodes": [{"id": o} for o in self.orders]}}
 
 
+class FixesFakeShop(LiveFakeShop):
+    """List 2's store. The defaults are what the documents say (F4: a deactivation keeps its units;
+    E15: an activation with ``available`` 0 drops them; T1: a write to an inactive level is accepted;
+    C4: the old body is refused on an absent level as on an active one; C5: a re-sent key answers its
+    cached result), the media are READY after two polls and the image job done after two — every
+    one of them a switch, so a test can give the store the other answer."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.locations = {P: "Promo", M: "Magazzino", ABB: "Abbigliamento"}
+        self.refuse_last_level = True                       # R061, the store's answer
+        for n, gid in enumerate(sorted(self.meta)):         # the three outlet members: two images each, on the CDN
+            self.meta[gid]["media"] = [f"{CDN}outlet{n}-{i}.jpg" for i in (1, 2)]
+        # C3: F4 / T1 / E15 (``activation_keeps_units`` is the base fake's switch)
+        self.deactivate_clears_units = False
+        self.inactive_write_refused = False
+        self.absent_write_refused = True                    # an adjust at an absent level: the fake's own refusal
+        # C4
+        self.old_body_ok_on_absent = False
+        self.hide_inactive_quantities = False               # an inactive level answers `quantities: []`
+        # C2: D10 refused outright, or answering ok without creating the level (D11 then meets the last level)
+        self.activate_refused: Optional[str] = None
+        self.activate_refused_when: Callable[[Dict[str, Any]], bool] = lambda variables: True   # which D10s
+        self.activate_noop = False
+        # C1: media and job
+        self.media_processing_polls = 2                     # A's T.mediaStatus polls answering PROCESSING
+        self.media_never_ready = False
+        self.copied_processing_polls = 0                    # B's copied media: PROCESSING polls after the copy
+        self.job_done_after_polls = 2                       # T.job polls answering done false
+        self.job_never_done = False
+        self.duplicate_copies_images = True
+        self.duplicate_has_job = True
+        self.jobs: Dict[str, Dict[str, Any]] = {}
+        self.media_wait: Dict[str, int] = {}
+        self.media_polls: Counter = Counter()
+
+    def _level_json(self, lvl: Level, loc: str) -> Dict[str, Any]:
+        out = super()._level_json(lvl, loc)
+        if self.hide_inactive_quantities and not lvl.active:
+            out["quantities"] = []
+        return out
+
+    # -- C1: productSet's files, D1's includeImages, the job, the media status -----------------------------
+    def _h_T_productSet(self, v: Dict[str, Any], body: str) -> Dict[str, Any]:
+        out = super()._h_T_productSet(v, body)
+        gid = out["productSet"]["product"]["id"]
+        self.meta[gid]["media"] = [f["originalSource"] for f in v["input"].get("files") or []]
+        self.media_wait[gid] = self.media_processing_polls
+        return out
+
+    def _h_D1(self, v: Dict[str, Any], body: str) -> Dict[str, Any]:
+        out = super()._h_D1(v, body)
+        gid = out["productDuplicate"]["newProduct"]["id"]
+        asked = v.get("includeImages") is True
+        urls = list(self.meta[v["productId"]]["media"]) if asked and self.duplicate_copies_images else []
+        job = None
+        if asked and self.duplicate_has_job:
+            job = {"id": self._id("Job"), "done": False}
+            self.jobs[job["id"]] = {"product": gid, "urls": urls, "polls": 0, "applied": False}
+        elif urls:                                          # no job: the copy is immediate
+            self.meta[gid]["media"] = urls
+            self.media_wait[gid] = self.copied_processing_polls
+        out["productDuplicate"]["imageJob"] = job
+        return out
+
+    def _h_T_job(self, v: Dict[str, Any], body: str) -> Dict[str, Any]:
+        job = self.jobs.get(v["id"])
+        if job is None:
+            return {"job": None}
+        job["polls"] += 1
+        done = not self.job_never_done and job["polls"] > self.job_done_after_polls
+        if done and not job["applied"]:                     # the copy lands when the job completes
+            job["applied"] = True
+            self.meta[job["product"]]["media"] = list(job["urls"])
+            self.media_wait[job["product"]] = self.copied_processing_polls
+        return {"job": {"id": v["id"], "done": done}}
+
+    def _h_T_mediaStatus(self, v: Dict[str, Any], body: str) -> Dict[str, Any]:
+        p = self.products.get(v["id"])
+        if p is None:
+            return {"product": None}
+        self.media_polls[p.gid] += 1
+        ready = not self.media_never_ready and self.media_polls[p.gid] > self.media_wait.get(p.gid, 0)
+        return {"product": {"media": {"nodes": [
+            {"id": f"gid://shopify/MediaImage/{i + 1}", "status": "READY" if ready else "PROCESSING",
+             "mediaContentType": "IMAGE"} for i, _ in enumerate(self.meta[p.gid]["media"])]}}}
+
+    # -- C2 / C3 / C4: the inventory answers ------------------------------------------------------------------
+    def _h_D10(self, v: Dict[str, Any], body: str) -> Dict[str, Any]:
+        if self.activate_refused and self.activate_refused_when(v):
+            self.refused.append(("activate", copy.deepcopy(v)))
+            return {"inventoryActivate": {"inventoryLevel": None,
+                                          "userErrors": [{"field": None, "message": self.activate_refused}]}}
+        if self.activate_noop:
+            return {"inventoryActivate": {"inventoryLevel": {"id": "gid://shopify/InventoryLevel/0", "isActive": True},
+                                          "userErrors": []}}
+        return self._activate(v, body)                      # the base's: R053, and `activation_keeps_units`
+
+    def _h_T_activateOld(self, v: Dict[str, Any], body: str) -> Dict[str, Any]:
+        k = (v["inventoryItemId"], v["locationId"])
+        if self.old_body_ok_on_absent and k not in self.levels:
+            def run() -> Dict[str, Any]:
+                lvl = self.levels[k] = Level(self._id("InventoryLevel"))
+                return {"inventoryActivate": {"inventoryLevel": {"id": lvl.id, "isActive": True}, "userErrors": []}}
+
+            return self._keyed(v["idempotencyKey"], body, run, "inventoryActivate")
+        return self._activate(v, body)                      # available and onHand together: R053's refusal
+
+    def _h_D11(self, v: Dict[str, Any], body: str) -> Dict[str, Any]:
+        out = super()._h_D11(v, body)
+        if self.deactivate_clears_units and not out["inventoryDeactivate"]["userErrors"]:
+            for lvl in self.levels.values():
+                if lvl.id == v["inventoryLevelId"]:
+                    lvl.available = lvl.on_hand = 0
+        return out
+
+    def _h_D9(self, v: Dict[str, Any], body: str) -> Dict[str, Any]:
+        for ch in v["input"]["changes"]:
+            lvl = self.levels.get((ch["inventoryItemId"], ch["locationId"]))
+            if (lvl is None and self.absent_write_refused) or (lvl is not None and not lvl.active
+                                                               and self.inactive_write_refused):
+                self.refused.append(("adjust", copy.deepcopy(v)))
+                return {"inventoryAdjustQuantities": {"inventoryAdjustmentGroup": None, "userErrors": [{
+                    "field": ["input", "changes"], "message": "The item is not active at the location (the fake's words)",
+                    "code": "INVALID_QUANTITY_DOCUMENT"}]}}
+        return super()._h_D9(v, body)
+
+
 class FakeAdapter(BaseAdapter):
     def __init__(self, shop: LiveFakeShop, *, tag: int, token: str = TOKEN, url: str = contract.GRAPHQL_URL) -> None:
         super().__init__()
@@ -427,8 +577,8 @@ def make_factory(shop: LiveFakeShop, token: str = TOKEN) -> Callable[[Any], Shop
     return factory
 
 
-def fake_keys() -> Dict[str, str]:
-    return {name: f"key-{name}" for name in contract.KEY_NAMES}
+def fake_keys(names: Optional[Tuple[str, ...]] = None) -> Dict[str, str]:
+    return {name: f"key-{name}" for name in names or contract.KEY_NAMES}
 
 
 def run_fake(tmp_path: Path, shop: Optional[LiveFakeShop] = None, *, hooks=None, clock: Optional[FakeClock] = None,
@@ -497,3 +647,66 @@ def assert_stopped_and_clean(run: Run, shop: LiveFakeShop, code: int, attempts: 
     assert code == 2
     assert shop.violations == [] and attempts == []
     return stops[0]
+
+
+# -- list 2 ------------------------------------------------------------------------------------------------
+
+def run_fixes(tmp_path: Path, shop: Optional[FixesFakeShop] = None, *, hooks=None, clock: Optional[FakeClock] = None,
+              now: datetime = NOW) -> Tuple[FixesRun, FixesFakeShop, int, List[str], List[float]]:
+    """One list 2 run against the fake. ``sleep`` advances the clock, so the seconds C1 records (the
+    image job's) and the 15-minute deadline are the sleeps' sum, as on the wall clock."""
+    shop = shop or FixesFakeShop()
+    keys = fake_keys(contract.FIXES_KEY_NAMES)
+    clock = clock or FakeClock()
+    lines: List[str] = []
+    sleeps: List[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.advance(seconds)
+
+    run = FixesRun(token=TOKEN, log_root=tmp_path, transport_factory=make_factory(shop), clock=clock, sleep=sleep,
+                   now_utc=lambda: now, new_key=lambda name: keys[name], hooks=hooks, out=lines.append)
+    code = run.execute()
+    return run, shop, code, lines, sleeps
+
+
+def cleanup_fixes(tmp_path: Path, shop: LiveFakeShop, run_id: str = RUN_ID,
+                  hooks=None) -> Tuple[Dict[str, Any], List[float]]:
+    sleeps: List[float] = []
+    res = run_fixes_cleanup(run_id=run_id, token=TOKEN, log_root=tmp_path, transport_factory=make_factory(shop),
+                            clock=FakeClock(), sleep=sleeps.append, hooks=hooks, out=lambda s: None)
+    return res, sleeps
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """``python -m tests.f73_fake --list {f73,fixes} --log-root <dir>``: one whole run against the
+    offline store (no network: the real adapter is made to refuse), its lines and where the run log
+    and ``summary.md`` are. ``--log-root`` is required: it never defaults to the real run's directory."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m tests.f73_fake", description=main.__doc__)
+    parser.add_argument("--list", required=True, choices=("f73", "fixes"), dest="list_name")
+    parser.add_argument("--log-root", required=True, type=Path)
+    args = parser.parse_args(argv)
+
+    def refuse(self, request, *a, **k):
+        raise AssertionError(f"real network: {request.method} {request.url}")
+
+    requests.adapters.HTTPAdapter.send = refuse          # this process is the demo's own
+    args.log_root.mkdir(parents=True, exist_ok=True)
+    if args.list_name == "fixes":
+        run, shop, code, lines, _ = run_fixes(args.log_root)
+    else:
+        run, shop, code, lines, _ = run_fake(args.log_root)
+    print("\n".join(lines))
+    print(f"offline run of list {args.list_name}: exit {code}, verdict {run.verdict}; "
+          f"fake store: {len(shop.received)} requests, {len(shop.mutations())} mutations; "
+          f"products left with the marker: {shop.marker_products()}")
+    return code
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(main())

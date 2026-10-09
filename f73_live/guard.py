@@ -24,6 +24,15 @@ once, ``transport.py:115-122``), and a status other than DRAFT / ARCHIVED, a
 collection membership or a non-Promo level read on the test products aborts the
 run (list §5 guard 3). In the clean-up these are recorded, never blocking: the
 clean-up is where an abort goes.
+
+**Two lists, one machinery.** What differs per list is a :class:`Policy`: the documents
+it sends, the mutation rules, the statuses, the locations a level of ``A`` / ``B`` may
+sit at, the budgets. :data:`LIST1` is list 1's (``docs/f7.3-live-tests.md`` §5), unchanged
+but for the two bodies the fix branch changed; :data:`FIXES` is list 2's
+(``docs/f7.3-fixes-live-check.md`` §5): Magazzino beside Promo, no unit ever written at
+Magazzino, the levels read off ``D12`` / ``D13`` answers by what was asked (so a level id
+is "read at M on J1" because the guard saw the answer to that question, not because the
+runner says so).
 """
 from __future__ import annotations
 
@@ -33,12 +42,12 @@ import threading
 import time
 from collections import Counter
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Set, Tuple
 
 from requests.adapters import BaseAdapter
 
 from f73_live import contract
-from f73_live.documents import DOCUMENTS, Doc, describe
+from f73_live.documents import BY_NAME, DOCUMENTS, Doc, describe
 from f73_live.runlog import RunLog
 
 
@@ -62,6 +71,9 @@ class GuardAbort(RunStop):
 
 
 ALLOW_ROLES = ("P", "OS", "A", "A1", "A2", "I1", "I2", "L1", "L2", "B", "B1", "B2", "J1", "J2")
+# list 2 §5 guard 1: P, M (S0.1); A, A1, A2, I1, I2 (S1.1); B, B1, B2, J1, J2 (S2.1 / the first read of B);
+# each level id read on them is learned from the answers, not named here.
+FIXES_ALLOW_ROLES = ("P", "M", "A", "A1", "A2", "I1", "I2", "B", "B1", "B2", "J1", "J2")
 PRODUCT_ROLES = ("A", "B")
 ITEM_ROLES = ("I1", "I2", "J1", "J2")
 LIVE_STATUSES = frozenset({"DRAFT", "ARCHIVED"})
@@ -83,6 +95,18 @@ def gids(node: Any, path: str = "variables") -> Iterator[Tuple[str, str]]:
             yield m.group(0), path
 
 
+def strings(node: Any) -> Iterator[str]:
+    """Every string value anywhere in ``node`` (keys excluded)."""
+    if isinstance(node, dict):
+        for v in node.values():
+            yield from strings(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from strings(v)
+    elif isinstance(node, str):
+        yield node
+
+
 def _has_key(node: Any, key: str) -> bool:
     if isinstance(node, dict):
         return key in node or any(_has_key(v, key) for v in node.values())
@@ -98,6 +122,25 @@ def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
             raise ValueError(f"duplicate key {k!r}")
         out[k] = v
     return out
+
+
+Rule = Callable[["SendGuard", Dict[str, Any], bool, Doc], Optional[str]]
+
+
+@dataclass(frozen=True)
+class Policy:
+    """What one list lets through; the guard's machinery around it is shared."""
+
+    name: str                          # the CLI's --list value
+    allow_roles: Tuple[str, ...]       # the roles whose ids the allow-list takes
+    docs: Optional[FrozenSet[str]]     # the document names this list sends (None: every registered one)
+    rules: Mapping[str, Rule]          # mutation root -> the rule its variables must satisfy
+    live_statuses: Tuple[str, ...]     # a status outside these, read on A / B, aborts
+    level_locations: Tuple[str, ...]   # a level of A / B anywhere else aborts
+    level_label: str                   # how that abort names such a level
+    zero_at: Tuple[str, ...]           # a quantity other than 0 read here on A / B aborts
+    learn: bool                        # learn level ids and image URLs from the answers (list 2)
+    budget: Tuple[int, int, int]       # the run's calls, mutations, POSTs
 
 
 @dataclass
@@ -140,7 +183,8 @@ class _ApprovalAdapter(BaseAdapter):
 
 class SendGuard:
     def __init__(self, marker: contract.Marker, log: RunLog, *, clock: Callable[[], float] = time.time,
-                 url: str = contract.GRAPHQL_URL) -> None:
+                 url: str = contract.GRAPHQL_URL, policy: Optional[Policy] = None) -> None:
+        self.policy = policy if policy is not None else LIST1
         self.marker = marker
         self.log = log
         self.clock = clock
@@ -160,6 +204,9 @@ class SendGuard:
         self.refusals: List[Dict[str, Any]] = []
         self.findings: List[str] = []
         self.closed = False
+        self.urls: List[str] = []                       # list 2: the image URLs bound at S0.4 (productSet's `files` only)
+        self.seen_urls: Set[str] = set()
+        self.level_at: Dict[Tuple[str, str], Set[str]] = {}   # (inventory item, location) -> level ids read there
         self._barrier: Optional[threading.Barrier] = None
         self._barrier_left = 0
         self._seq = 0
@@ -170,8 +217,7 @@ class SendGuard:
         self.n_calls = self.n_posts = self.n_mutations = 0
         self.root_counts: Counter = Counter()
         if self.mode == "run":
-            self.max_calls, self.max_mutations, self.max_posts = (
-                contract.MAX_RUN_CALLS, contract.MAX_RUN_MUTATIONS, contract.MAX_RUN_POSTS)
+            self.max_calls, self.max_mutations, self.max_posts = self.policy.budget
         else:
             self.max_calls, self.max_mutations, self.max_posts = (
                 contract.MAX_CLEANUP_CALLS, contract.MAX_CLEANUP_MUTATIONS, contract.MAX_CLEANUP_POSTS)
@@ -181,7 +227,8 @@ class SendGuard:
         """The run's ids read off answers; in the clean-up also every product that
         passed the marker check on an answer read in this process (§6 step 2) —
         a product created by a send whose answer was lost was never bound."""
-        bound = {self.ids[r] for r in ALLOW_ROLES if r in self.ids}
+        bound = {self.ids[r] for r in self.policy.allow_roles if r in self.ids}
+        bound |= {level for ids in self.level_at.values() for level in ids}   # list 2: read on A / B's items
         return bound | self.verified if self.mode == "cleanup" else bound
 
     def enter_cleanup(self, log: RunLog) -> None:
@@ -223,6 +270,8 @@ class SendGuard:
                 self.stop(f"bind P: {gid} is not the list's Promo {contract.PROMO}")
             if role == "OS" and gid != contract.ONLINE_STORE:
                 self.stop(f"bind OS: {gid} is not the list's Online Store {contract.ONLINE_STORE}")
+            if role == "M" and gid != contract.MAGAZZINO:
+                self.stop(f"bind M: {gid} is not the list's Magazzino {contract.MAGAZZINO}")
             old = self.ids.get(role)
             if old is not None and old != gid:
                 self.stop(f"bind {role}: already {old}, an answer says {gid}")
@@ -234,6 +283,18 @@ class SendGuard:
                 self.ids[role] = gid
                 self.log.event("bind", role=role, gid=gid, step=self.step)
             return gid
+
+    def bind_urls(self, urls: List[str]) -> None:
+        """List 2 §5 guard 1: the image URLs of the S0.4 read — each read in an answer — are the only
+        ones ``productSet``'s ``files`` may carry, and they appear in no other mutation."""
+        with self.lock:
+            for url in urls:
+                if not isinstance(url, str) or not url.startswith("https://"):
+                    self.stop(f"bind urls: not an https URL: {url!r}")
+                if url not in self.seen_urls:
+                    self.stop(f"bind urls: {url} was read in no answer")
+            self.urls = list(urls)
+            self.log.event("bind-urls", urls=self.urls, step=self.step)
 
     def verify_for_delete(self, gid: str) -> None:
         """Clean-up: ``gid`` passed the marker check on an answer read just now."""
@@ -368,6 +429,9 @@ class SendGuard:
         spec: Optional[Doc] = DOCUMENTS.get(query) if isinstance(query, str) else None
         if spec is None:
             self._refusal(f"document not among the run's ({describe(query)})", body, "UNLISTED")
+        if self.policy.docs is not None and spec.name not in self.policy.docs:
+            self._refusal(f"document not among the run's ({describe(query)}; {spec.name} is not sent by the "
+                          f"{self.policy.name} list)", body, spec.name)
         if not isinstance(variables, dict):
             self._refusal("variables must be an object", body, spec.name)
         is_mut = spec.op == "mutation"
@@ -392,10 +456,12 @@ class SendGuard:
             for gid, path in gids(variables):
                 if gid not in allowed:
                     self._refusal(f"{gid} at {path} is not on the allow-list", body, spec.name)
-            rule = _RULES.get(root)
+            if self.urls and root != "productSet" and any(x in self.urls for x in strings(variables)):
+                self._refusal("an image URL read at S0.4 outside productSet's files", body, spec.name)
+            rule = self.policy.rules.get(root)
             if rule is None:
                 self._refusal(f"no rule for mutation root {root}", body, spec.name)
-            why = rule(self, variables, resend)
+            why = rule(self, variables, resend, spec)
             if why:
                 self._refusal(f"{root}: {why}", body, spec.name)
             if root == "productSet" and self.t_create is None:
@@ -410,6 +476,7 @@ class SendGuard:
         req = self.log.write_bytes(self.log.name(self._seq, self.step, spec.name, "req"), body)
         call = Call(self._seq, self.log.tag, self.mode, self.step, spec.name, spec.op, root, resend, req)
         self.calls.append(call)
+        self._local.request = (spec.name, variables)    # what was asked: the answer's scan reads it
         return call, body
 
     def _is_resend(self, body: bytes, is_mut: bool) -> bool:
@@ -444,6 +511,8 @@ class SendGuard:
                     codes.append(str(code))
             for gid, _ in gids(data):
                 self.seen.add(gid)
+            if self.policy.learn:
+                self.seen_urls.update(x for x in strings(data) if x.startswith("https://"))
         status = call.status
         if status == 429:
             call.outcome = "429"
@@ -464,7 +533,8 @@ class SendGuard:
             self._answer_abort(f"X-Shopify-API-Version is {call.version!r} on {call.doc} at {call.step} "
                                f"(pinned {contract.API_VERSION})")
         if isinstance(data, dict) and isinstance(data.get("data"), dict):
-            self._scan(data["data"])
+            asked_doc, asked_vars = getattr(self._local, "request", (call.doc, {}))
+            self._scan(data["data"], asked_doc, asked_vars)
 
     def _answer_abort(self, reason: str) -> None:
         if self.mode == "run":
@@ -472,7 +542,7 @@ class SendGuard:
         self.findings.append(reason)
         self.log.event("finding", reason=reason, step=self.step)
 
-    def _scan(self, root: Any) -> None:
+    def _scan(self, root: Any, doc: str = "", variables: Optional[Dict[str, Any]] = None) -> None:
         """list §5 guard 3 on every answer: the test products' status, collections
         and levels, wherever an answer carries them."""
         prods = {self.ids[r] for r in PRODUCT_ROLES if r in self.ids}
@@ -489,7 +559,7 @@ class SendGuard:
                 continue
             gid = n.get("id")
             if gid in prods:
-                if "status" in n and n["status"] not in LIVE_STATUSES:
+                if "status" in n and n["status"] not in self.policy.live_statuses:
                     self._answer_abort(f"status {n['status']!r} read on {gid} at {self.step}")
                 cols = n.get("collections")
                 if isinstance(cols, dict) and (cols.get("nodes") or []):
@@ -500,9 +570,42 @@ class SendGuard:
             if gid in items and isinstance(n.get("inventoryLevels"), dict):
                 for lvl in n["inventoryLevels"].get("nodes") or []:
                     loc = ((lvl or {}).get("location") or {}).get("id") if isinstance(lvl, dict) else None
-                    if loc != contract.PROMO:
-                        self._answer_abort(f"a non-Promo level ({loc}) read on item {gid} at {self.step}")
+                    if loc not in self.policy.level_locations:
+                        self._answer_abort(f"{self.policy.level_label} ({loc}) read on item {gid} at {self.step}")
             stack.extend(n.values())
+        if self.policy.learn and variables is not None and isinstance(root, dict):
+            self._scan_levels(root, doc, variables, prods, items)
+
+    def _scan_levels(self, data: Dict[str, Any], doc: str, variables: Dict[str, Any], prods: Set[str],
+                     items: Set[str]) -> None:
+        """List 2 §5 guard 3 and guard 1 on ``D13`` / ``D12`` answers, by what was asked: the product
+        (or item) and location in the request, not the roles the runner has bound so far — B's items
+        are unbound when D13 first reads them. Each level read is learned (its id joins the allow-list,
+        and is "read at <location> on <item>" for the deactivation rule); a location outside the
+        policy's, or a quantity other than 0 at a ``zero_at`` location, aborts."""
+        rows: List[Tuple[Any, Any, Any, Any]] = []        # (item, location, level id, quantities)
+        if doc == "D13" and variables.get("id") in prods:
+            for var in ((data.get("node") or {}).get("variants") or {}).get("nodes") or []:
+                item = (var or {}).get("inventoryItem") or {}
+                for lvl in (item.get("inventoryLevels") or {}).get("nodes") or []:
+                    lvl = lvl or {}
+                    rows.append((item.get("id"), (lvl.get("location") or {}).get("id"), lvl.get("id"),
+                                 lvl.get("quantities")))
+        elif doc == "D12" and variables.get("id") in items:
+            lvl = (data.get("inventoryItem") or {}).get("inventoryLevel")
+            if isinstance(lvl, dict):
+                rows.append((variables["id"], variables.get("loc"), lvl.get("id"), lvl.get("quantities")))
+        for item, loc, level_id, quantities in rows:
+            if loc not in self.policy.level_locations:
+                self._answer_abort(f"{self.policy.level_label} ({loc}) read on item {item} at {self.step}")
+            if isinstance(item, str) and isinstance(loc, str) and isinstance(level_id, str):
+                self.level_at.setdefault((item, loc), set()).add(level_id)
+            if loc in self.policy.zero_at:
+                bad = [q for q in quantities or [] if isinstance(q, dict) and isinstance(q.get("quantity"), int)
+                       and q["quantity"] != 0]
+                if bad:
+                    self._answer_abort(f"a quantity {bad[0]['quantity']} ({bad[0].get('name')}) read at {loc} on "
+                                       f"item {item} at {self.step}")
 
 
 # -- the mutation rules (list §5 guard 2) ---------------------------------------------------------
@@ -673,3 +776,174 @@ _RULES: Dict[str, Callable[[SendGuard, Dict[str, Any], bool], Optional[str]]] = 
     "inventoryActivate": _rule_activate,
     "inventoryDeactivate": _rule_deactivate,
 }
+
+
+# -- list 2's mutation rules (docs/f7.3-fixes-live-check.md §5 "The guard", rule 2) ------------------
+# Same contract as above, plus the document the body was built from. Magazzino (`M`) is on the
+# allow-list, so the id sweep lets it through: what keeps a unit or an activation from ever landing
+# there is these rules.
+
+FIXES_ITEM_ROLES = ("I1", "I2", "J1", "J2")
+_NEW_ACTIVATION = ("inventoryItemId", "locationId", "available", "idempotencyKey")
+_OLD_ACTIVATION = ("inventoryItemId", "locationId", "available", "onHand", "idempotencyKey")
+
+
+def _is_int(x: Any, value: Optional[int] = None) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and (value is None or x == value)
+
+
+def _fixes_items(g: SendGuard) -> Set[str]:
+    return {g.ids[r] for r in FIXES_ITEM_ROLES if r in g.ids}
+
+
+def _rule2_product_set(g: SendGuard, v: Dict[str, Any], resend: bool, doc: Doc) -> Optional[str]:
+    """``productSet`` once, no ``id``, the marker, every ``inventoryQuantities`` entry at M with quantity
+    0 and no other location, ``files`` = the S0.4 URLs — and the whole input equal to list 2 §3's."""
+    if not resend and g.root_counts["productSet"] >= 1:
+        return "sent once already"
+    inp = v.get("input") if list(v) == ["input"] else None
+    if not isinstance(inp, dict):
+        return "variables must be {input}"
+    if _has_key(inp, "id"):
+        return "the input carries an id"
+    m = g.marker
+    if (inp.get("title"), inp.get("handle"), inp.get("vendor"), inp.get("productType")) != (
+            m.title, m.handle, m.vendor, m.product_type):
+        return "the input lacks the marker (title / handle / vendor / productType)"
+    if inp.get("status") != "DRAFT":
+        return f"status {inp.get('status')!r}, not DRAFT"
+    variants = inp.get("variants")
+    if not isinstance(variants, list) or not variants:
+        return "the input has no variants"
+    mag = _id(g, "M")
+    for var in variants:
+        if not isinstance(var, dict) or var.get("sku") != m.sku:
+            return "a variant without the marker SKU"
+        quantities = var.get("inventoryQuantities")
+        if mag is None or not isinstance(quantities, list) or not quantities or not all(
+                isinstance(q, dict) and set(q) == {"locationId", "name", "quantity"} and q["locationId"] == mag
+                and q["name"] == "available" and _is_int(q["quantity"], 0) for q in quantities):
+            return ("every inventoryQuantities entry must be {locationId: M, name: available, quantity: 0}: "
+                    "no quantity at Promo or any other location, no unit at Magazzino")
+    if not g.urls or inp.get("files") != [{"originalSource": u, "contentType": "IMAGE", "alt": ""} for u in g.urls]:
+        return "files must be the image URLs read at S0.4, each bound from an answer, and nothing else"
+    if inp != contract.product_set_input_fixes(m, g.urls, mag):
+        return "the input is not list 2 §3's"
+    return None
+
+
+def _rule2_activate(g: SendGuard, v: Dict[str, Any], resend: bool, doc: Doc) -> Optional[str]:
+    """``inventoryActivate`` at P on one of the four items — never M. The new body (``available``
+    only: D10) anywhere the step allows; the old one (``available`` and ``onHand``: T.activateOld,
+    C4) at S5.1 only."""
+    old = doc.name == "T.activateOld"
+    shape = _OLD_ACTIVATION if old else _NEW_ACTIVATION
+    if set(v) != set(shape):
+        return f"variables are {{{', '.join(shape)}}}"
+    loc = v.get("locationId")
+    if loc is not None and loc == _id(g, "M"):
+        return "never at Magazzino: locationId must be P"
+    if loc != _id(g, "P"):
+        return "locationId must be P"
+    if v.get("inventoryItemId") not in _fixes_items(g):
+        return "the item must be one of I1, I2, J1, J2"
+    if not _is_int(v.get("available"), 0) or (old and not _is_int(v.get("onHand"), 0)) \
+            or v.get("idempotencyKey") not in g.keys:
+        return f"available 0{', onHand 0' if old else ' (no onHand)'} and one of the run's keys"
+    if old and g.step != "S5.1":
+        return "the old body (available and onHand) is S5.1's only"
+    return None
+
+
+def _rule2_adjust(g: SendGuard, v: Dict[str, Any], resend: bool, doc: Doc) -> Optional[str]:
+    """``inventoryAdjustQuantities`` at P — never M — on one of the four items; the run's keys."""
+    if set(v) != {"input", "idempotencyKey"} or v.get("idempotencyKey") not in g.keys:
+        return "the key must be one of the run's (written to the log before any send)"
+    inp = v.get("input")
+    if not isinstance(inp, dict) or set(inp) - {"name", "reason", "changes"}:
+        return "input is {name, reason, changes}"
+    if inp.get("name") != "available" or inp.get("reason") != "correction":
+        return "name available, reason correction"
+    changes = inp.get("changes")
+    if not isinstance(changes, list) or len(changes) != 1:
+        return "one change"
+    ch = changes[0]
+    if not isinstance(ch, dict) or set(ch) != {"inventoryItemId", "locationId", "delta", "changeFromQuantity"}:
+        return "a change is {inventoryItemId, locationId, delta, changeFromQuantity}"
+    loc = ch.get("locationId")
+    if loc is not None and loc == _id(g, "M"):
+        return "never at Magazzino: locationId must be P"
+    if loc != _id(g, "P"):
+        return "locationId must be P"
+    if ch.get("inventoryItemId") not in _fixes_items(g):
+        return "the item must be one of I1, I2, J1, J2"
+    delta, cfq = ch.get("delta"), ch.get("changeFromQuantity")
+    if not _is_int(delta) or abs(delta) > 10:
+        return "delta must be a small integer"
+    if cfq is not None and not _is_int(cfq):
+        return "changeFromQuantity must be an integer or null"
+    return None
+
+
+def _rule2_deactivate(g: SendGuard, v: Dict[str, Any], resend: bool, doc: Doc) -> Optional[str]:
+    """``inventoryDeactivate`` on a level id the guard saw answered at M on J1 / J2 (S3.3), or at P on
+    I1 (S4.3 only). Never an A item's Magazzino level (A stays stocked), never B's Promo level."""
+    if list(v) != ["inventoryLevelId"]:
+        return "variables are {inventoryLevelId}"
+    level, mag, promo = v["inventoryLevelId"], _id(g, "M"), _id(g, "P")
+    j_at_m = {x for role in ("J1", "J2") for x in g.level_at.get((_id(g, role) or "", mag or ""), ())}
+    i1_at_p = set(g.level_at.get((_id(g, "I1") or "", promo or ""), ()))
+    if level in j_at_m and g.step == "S3.3":
+        return None
+    if level in i1_at_p and g.step == "S4.3":
+        return None
+    return "only a level read at M on J1 / J2 (S3.3), or at P on I1 (S4.3 only)"
+
+
+def _no_doc(rule: Callable[[SendGuard, Dict[str, Any], bool], Optional[str]]) -> Rule:
+    """A list 1 rule, which does not look at the document."""
+    return lambda g, v, resend, doc: rule(g, v, resend)
+
+
+# -- the two policies -------------------------------------------------------------------------------
+
+_LIST2_ONLY_DOCS = frozenset({"T.job", "T.mediaStatus", "T.activateOld"})
+_FIXES_DOCS = frozenset({
+    "D1", "D6", "D8", "D9", "D10", "D11", "D12", "D13", "D14", "D18", "D19", "D20",   # list 2 §2: not D2-D4, D15-D17
+    "T.productSet", "T.levelNoInactive", "T.variantsBySku", "T.productsByTitle", "T.markerRead", "T.ordersBySku",
+    "T.job", "T.mediaStatus", "T.activateOld",
+})
+assert _FIXES_DOCS <= set(BY_NAME) and _LIST2_ONLY_DOCS <= _FIXES_DOCS
+
+LIST1 = Policy(
+    name="f73",
+    allow_roles=ALLOW_ROLES,
+    docs=frozenset(BY_NAME) - _LIST2_ONLY_DOCS,
+    rules={root: _no_doc(rule) for root, rule in _RULES.items()},
+    live_statuses=("DRAFT", "ARCHIVED"),
+    level_locations=(contract.PROMO,),
+    level_label="a non-Promo level",
+    zero_at=(),
+    learn=False,
+    budget=(contract.MAX_RUN_CALLS, contract.MAX_RUN_MUTATIONS, contract.MAX_RUN_POSTS),
+)
+
+FIXES = Policy(
+    name="fixes",
+    allow_roles=FIXES_ALLOW_ROLES,
+    docs=_FIXES_DOCS,
+    rules={
+        "productSet": _rule2_product_set,
+        "productDuplicate": _no_doc(_rule_product_duplicate),      # productId A, includeImages true: the same rule
+        "inventoryActivate": _rule2_activate,
+        "inventoryAdjustQuantities": _rule2_adjust,
+        "inventoryDeactivate": _rule2_deactivate,
+        "productDelete": _no_doc(_rule_product_delete),            # A or B (run); marker-verified (clean-up)
+    },
+    live_statuses=("DRAFT",),
+    level_locations=(contract.PROMO, contract.MAGAZZINO),
+    level_label="a level beyond P and M",
+    zero_at=(contract.MAGAZZINO,),
+    learn=True,
+    budget=(contract.FIXES_MAX_RUN_CALLS, contract.FIXES_MAX_RUN_MUTATIONS, contract.FIXES_MAX_RUN_POSTS),
+)
