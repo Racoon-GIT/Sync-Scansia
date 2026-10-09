@@ -40,6 +40,9 @@ EXPECTED = {
     "T.unpublish": ("mutation", ("publishableUnpublish",)), "T.levelNoInactive": ("query", ("inventoryItem",)),
     "T.variantsBySku": ("query", ("productVariants",)), "T.productsByTitle": ("query", ("products",)),
     "T.markerRead": ("query", ("product",)), "T.ordersBySku": ("query", ("orders",)),
+    # list 2's test-only documents (docs/f7.3-fixes-live-check.md §2; pinned in test_f73_fixes_documents.py)
+    "T.job": ("query", ("job",)), "T.mediaStatus": ("query", ("product",)),
+    "T.activateOld": ("mutation", ("inventoryActivate",)),
 }
 
 

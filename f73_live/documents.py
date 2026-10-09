@@ -16,7 +16,7 @@ from typing import Dict, List, Tuple
 
 from backend.services import resolvers
 from backend.shopify import ops
-from backend.shopify.transport import is_mutation
+from backend.shopify.transport import is_mutation, request_body
 
 # -- test-only documents ---------------------------------------------------------------------
 
@@ -99,6 +99,45 @@ query($first: Int!, $query: String!) {
     nodes { id }
   }
 }"""
+
+# -- list 2's test-only documents (docs/f7.3-fixes-live-check.md §2) -------------------------------
+# Each is pinned byte for byte by tests/test_f73_fixes_documents.py: JOB and MEDIA_STATUS against
+# the list's own fenced text, ACTIVATE_OLD against `git show 619e6ae:backend/shopify/ops.py`.
+
+# T.job — C1's poll of D1's image job (S2.2).
+JOB = "query($id: ID!) { job(id: $id) { id done } }"
+
+# T.mediaStatus — C1: media processing state (D6 selects no status) (S1.3, S2.3).
+MEDIA_STATUS = "query($id: ID!) { product(id: $id) { media(first: 10) { nodes { id status mediaContentType } } } }"
+
+# T.activateOld — C4 (S5.1): a COPY of `ops._INVENTORY_ACTIVATE` at 619e6ae — `available` AND
+# `onHand` — absent from the fix branch (its D10 sends `available` only), so it cannot be imported.
+ACTIVATE_OLD = """
+mutation($inventoryItemId: ID!, $locationId: ID!, $available: Int, $onHand: Int, $idempotencyKey: String!) {
+  inventoryActivate(
+    inventoryItemId: $inventoryItemId
+    locationId: $locationId
+    available: $available
+    onHand: $onHand
+  ) @idempotent(key: $idempotencyKey) {
+    inventoryLevel { id isActive }
+    userErrors { field message }
+  }
+}"""
+ACTIVATE_OLD_SOURCE = ("619e6ae", "backend/shopify/ops.py", "_INVENTORY_ACTIVATE")
+
+
+def activate_old_request(inventory_item_gid: str, location_gid: str, idempotency_key: str) -> str:
+    """The body 619e6ae's ``ops.activate_request`` built (variables ``{inventoryItemId, locationId,
+    available: 0, onHand: 0, idempotencyKey}``, in that order) for :data:`ACTIVATE_OLD` — C4's probe:
+    the old body on an ABSENT level (the store refused it on an active one, R053)."""
+    return request_body(ACTIVATE_OLD, {
+        "inventoryItemId": inventory_item_gid,
+        "locationId": location_gid,
+        "available": 0,
+        "onHand": 0,
+        "idempotencyKey": idempotency_key,
+    })
 
 
 # -- the operation, read off the text -------------------------------------------------------
@@ -253,6 +292,9 @@ _TEST_ONLY = (
     ("T.productsByTitle", PRODUCTS_BY_TITLE),
     ("T.markerRead", MARKER_READ),
     ("T.ordersBySku", ORDERS_BY_SKU),
+    ("T.job", JOB),
+    ("T.mediaStatus", MEDIA_STATUS),
+    ("T.activateOld", ACTIVATE_OLD),
 )
 
 
