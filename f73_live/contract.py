@@ -46,10 +46,15 @@ NIGHT_LEAD_MIN = 20          # a run (<= 15 min) plus its clean-up started 20 mi
 # K1…K9 (list notation); T3d's attempts 2 and 3 need a new key each (list §2 T3d).
 KEY_NAMES = ("K1", "K2", "K2.2", "K2.3", "K3", "K4", "K5", "K6", "K7", "K8", "K9")
 
-# sha256 of the files whose documents and transport the run posts through, at
-# 619e6ae (what Render runs): the run refuses to start on any other bytes.
+# sha256 of the files whose documents and transport the run posts through, at the
+# fix branch (fix/f7-create-order, bbc1cfb: `ops.activate_request` sends `available`
+# only, D1 sends includeImages): the run refuses to start on any other bytes.
+# Re-pinned from 619e6ae (what Render runs): of the four files only ops.py differs
+# (its old pin was e1e6574e9cde…); resolvers.py, transport.py, config.py are the
+# same bytes at both revisions.
+CODE_PINS_REV = "bbc1cfb"
 CODE_PINS = {
-    "backend/shopify/ops.py": "e1e6574e9cdedfce87453771766c00d6bb6436ff7b7cd341d4be4203c8500b4c",
+    "backend/shopify/ops.py": "b7422e560c6d29e1316753da1693f074ed4509493be0ae65d3ef65e51e46ec75",
     "backend/services/resolvers.py": "13716d98d4a2e115b317a1380cb416959b713758b14bbbd2e4922fdb96078fd5",
     "backend/shopify/transport.py": "dffc86669d6c0d1cd0d2538a643a7b9b7f0f5170d68048cc79f5ef2ae9e32aca",
     "backend/config.py": "f341ecbb2380d585ed89a6397896de644437d333788c3acba32a7502643f1ac3",

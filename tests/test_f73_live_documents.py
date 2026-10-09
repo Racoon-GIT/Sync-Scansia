@@ -100,11 +100,22 @@ def test_the_control_read_is_fdfaf2f_s_constant_byte_for_byte():
     assert documents.LEVEL_WITHOUT_INACTIVE == m.group(1)
 
 
-def test_the_code_pins_are_619e6ae_s_files():
+def test_the_code_pins_are_the_fix_branch_s_files():
+    """Re-pinned from 619e6ae to the fix branch (bbc1cfb): the files in this tree, and the
+    blobs of the fix branch's own commit, both hash to the pins."""
+    assert contract.CODE_PINS_REV == "bbc1cfb"
     for rel, pin in contract.CODE_PINS.items():
         assert hashlib.sha256((ROOT / rel).read_bytes()).hexdigest() == pin, rel
     for rel, pin in contract.CODE_PINS.items():
-        assert hashlib.sha256(_git_show("619e6ae", rel).encode("utf-8")).hexdigest() == pin, rel
+        assert hashlib.sha256(_git_show(contract.CODE_PINS_REV, rel).encode("utf-8")).hexdigest() == pin, rel
+
+
+def test_only_ops_py_moved_between_619e6ae_and_the_fix_branch():
+    """The re-pin's scope, measured: ops.py changed (the activation body, D1's includeImages),
+    the other three pinned files are the same bytes at both revisions."""
+    moved = [rel for rel in contract.CODE_PINS
+             if _git_show("619e6ae", rel) != _git_show(contract.CODE_PINS_REV, rel)]
+    assert moved == ["backend/shopify/ops.py"]
 
 
 def test_fixed_values_agree_with_the_code():

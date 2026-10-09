@@ -537,9 +537,12 @@ def _rule_product_set(g: SendGuard, v: Dict[str, Any], resend: bool) -> Optional
 def _rule_product_duplicate(g: SendGuard, v: Dict[str, Any], resend: bool) -> Optional[str]:
     if not resend and g.root_counts["productDuplicate"] >= 1:
         return "sent once already"
+    # Re-pinned to the fix branch (bbc1cfb): D1 sends `includeImages: true` (F3), so the
+    # variables are the 619e6ae ones plus it — `is True`, not `== True` (1 == True).
     a = _id(g, "A")
-    if a is None or v != {"productId": a, "newTitle": g.marker.dup_title, "newStatus": "DRAFT"}:
-        return "only A, to the DUP title, as DRAFT"
+    if a is None or v.get("includeImages") is not True or {k: x for k, x in v.items() if k != "includeImages"} != {
+            "productId": a, "newTitle": g.marker.dup_title, "newStatus": "DRAFT"}:
+        return "only A, to the DUP title, as DRAFT, with includeImages true"
     return None
 
 
@@ -637,14 +640,17 @@ def _rule_adjust(g: SendGuard, v: Dict[str, Any], resend: bool) -> Optional[str]
 
 
 def _rule_activate(g: SendGuard, v: Dict[str, Any], resend: bool) -> Optional[str]:
-    if set(v) != {"inventoryItemId", "locationId", "available", "onHand", "idempotencyKey"}:
-        return "variables are {inventoryItemId, locationId, available, onHand, idempotencyKey}"
+    # Re-pinned to the fix branch (bbc1cfb): `ops.activate_request` sends `available` 0
+    # only — the store refuses `available` and `onHand` together (run 202610091404,
+    # R053) — so list 1's rule takes that body, not the 619e6ae one with `onHand` 0.
+    if set(v) != {"inventoryItemId", "locationId", "available", "idempotencyKey"}:
+        return "variables are {inventoryItemId, locationId, available, idempotencyKey}"
     if v.get("locationId") != _id(g, "P"):
         return "locationId must be P"
     if v.get("inventoryItemId") not in {_id(g, "I1"), _id(g, "I2")} - {None}:
         return "the item must be I1 or I2"
-    if v.get("available") != 0 or v.get("onHand") != 0 or v.get("idempotencyKey") not in g.keys:
-        return "available 0, onHand 0 and one of the run's keys"
+    if v.get("available") != 0 or v.get("idempotencyKey") not in g.keys:
+        return "available 0 and one of the run's keys"
     return None
 
 

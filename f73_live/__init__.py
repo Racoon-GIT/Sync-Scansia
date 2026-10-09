@@ -9,7 +9,7 @@ the version header is read on every raw response, R6's read before S2.13, the tw
 entry points, the run log's summary.
 
 F7's documents are IMPORTED from ``backend.shopify.ops`` / ``backend.services.resolvers``
-(the code Render runs, ``619e6ae``) — never copied; the test-only documents live
+(the fix branch's bytes, ``contract.CODE_PINS``, ``bbc1cfb``; list 1 ran at ``619e6ae``) — never copied; the test-only documents live
 in :mod:`f73_live.documents`, each defined once. No file of the app is changed:
 the guard wraps the live transport instance at run time.
 

@@ -92,6 +92,7 @@ class LiveFakeShop(FakeShop):
         self.key_hits: Counter = Counter()
         self.activate_keeps_units = False
         self.deactivate_refuses = False
+        self.refuse_last_level = False      # True: the store's answer to an item's last active level (R061)
         self.lose_after: Set[str] = set()   # doc names: applied, then the answer is lost (once each)
         self.answer_429: Counter = Counter()  # doc name → how many 429s it answers next, nothing applied
         self.orders: List[str] = []
@@ -231,6 +232,15 @@ class LiveFakeShop(FakeShop):
         if self.deactivate_refuses:
             return {"inventoryDeactivate": {"userErrors": [{"field": None, "message":
                     "The product couldn't be unstocked from Promo because it is the only location"}]}}
+        if not self.refuse_last_level:
+            # List 1's offline model, written before run 202610091404 (R061): an item's last
+            # active level can be deactivated. The merged base fake now refuses it (the store's
+            # real answer), so list 1's tests keep their accepted-path coverage (S3.9-S3.11)
+            # through this switch; `refuse_last_level = True` is the store's answer.
+            for lvl in self.levels.values():
+                if lvl.id == v["inventoryLevelId"]:
+                    lvl.active = False
+                    return {"inventoryDeactivate": {"userErrors": []}}
         return self._deactivate(v, body)
 
     def _h_D12(self, v, body):

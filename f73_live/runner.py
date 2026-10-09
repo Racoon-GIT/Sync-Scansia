@@ -1,7 +1,7 @@
 """The run (list §5, in the table's order) and the clean-up (list §6).
 
 Every call goes through F7's own op functions and documents where the list names
-a D-number, so the bodies posted are Render's byte for byte; the test-only calls
+a D-number, so the bodies posted are the pinned revision's byte for byte; the test-only calls
 use :mod:`f73_live.documents`. Every send passes :class:`f73_live.guard.SendGuard`.
 Any abort — a guard refusal, an abort condition, an unexpected error, Ctrl-C —
 goes to the clean-up, which needs nothing but RUN_ID.
@@ -47,14 +47,15 @@ def repo_root() -> Path:
 
 
 def preflight(now_utc: Optional[datetime]) -> None:
-    """Before any call: the documents and the transport are 619e6ae's bytes, the
-    pins agree, and (for a run, ``now_utc`` given) the night window is out."""
+    """Before any call: the documents and the transport are the pinned revision's
+    bytes (the fix branch, ``contract.CODE_PINS_REV``), the pins agree, and (for a
+    run, ``now_utc`` given) the night window is out."""
     root = repo_root()
     for rel, pin in contract.CODE_PINS.items():
         got = hashlib.sha256((root / rel).read_bytes()).hexdigest()
         if got != pin:
-            raise Refused(f"{rel} is not 619e6ae's (sha256 {got[:12]}…, pinned {pin[:12]}…): "
-                          "the documents posted would not be Render's")
+            raise Refused(f"{rel} is not {contract.CODE_PINS_REV}'s (sha256 {got[:12]}…, pinned {pin[:12]}…): "
+                          "the documents posted would not be the fix branch's")
     if PINNED_API_VERSION != contract.API_VERSION:
         raise Refused(f"backend.config pins {PINNED_API_VERSION}, the list {contract.API_VERSION}")
     if ops.OUTLET_COLLECTION_GID != contract.OUTLET or resolvers.OUTLET_COLLECTION_GID != contract.OUTLET:
@@ -439,7 +440,8 @@ class Run(_Session):
     # -- S2 -------------------------------------------------------------------------------------------
     def _s2(self) -> None:
         with self.step("S2.1", "D1 A → B: DRAFT duplicate", roots=("productDuplicate",)):
-            self.guard.bind("B", ops.product_duplicate(self.t, self.ids["A"], self.m.dup_title))
+            # The fix branch's D1 returns a `Duplicated` (gid + the image job), not the bare gid.
+            self.guard.bind("B", ops.product_duplicate(self.t, self.ids["A"], self.m.dup_title).product_gid)
             new = ((((self.guard.last_json() or {}).get("data") or {}).get("productDuplicate") or {})
                    .get("newProduct") or {})
             self.require("status", "DRAFT", new.get("status"), new.get("status") == "DRAFT")

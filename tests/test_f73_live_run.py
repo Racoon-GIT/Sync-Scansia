@@ -92,6 +92,22 @@ def test_t5_refused_skips_t1_t2_and_the_run_completes(tmp_path, attempts):
     assert shop.marker_products() == []
 
 
+def test_t5_refused_with_the_stores_own_last_level_message_is_recorded(tmp_path, attempts):
+    """Run 202610091404's R061: the store refuses an item's last active level («variants need to
+    be stocked at a minimum of 1 location», no code). The fake's flag is that answer; the run
+    records it in S3.8 and skips T1 / T2 / the activation, as with the plain refusal above."""
+    shop = LiveFakeShop()
+    shop.refuse_last_level = True
+    run, shop, code, _, _ = run_fake(tmp_path, shop)
+    verdicts = {r.name: r.verdict for r in run.steps}
+    assert (code, run.verdict) == (0, "COMPLETED")
+    assert verdicts["S3.8"] == "FAIL" and [verdicts[s] for s in ("S3.9", "S3.10", "S3.11")] == ["SKIPPED"] * 3
+    t5 = next(c for c in next(r for r in run.steps if r.name == "S3.8").checks if c["label"].startswith("T5 answer"))
+    assert "variants need to be stocked at a minimum of 1 location" in t5["read"]
+    assert [op for op, _ in shop.refused] == ["deactivate"]
+    assert (len(_mutations(run)), len(logical(run))) == (23, 73)
+
+
 def test_the_token_reaches_no_log_file_and_no_output_line(tmp_path, attempts, caplog):
     caplog.set_level("DEBUG")
     run, shop, code, lines, _ = run_fake(tmp_path)
@@ -371,7 +387,7 @@ def test_the_window_is_refused_from_20_minutes_before_it(tmp_path, attempts, utc
 def test_other_code_bytes_refuse_before_anything(tmp_path, monkeypatch):
     monkeypatch.setitem(contract.CODE_PINS, "backend/shopify/ops.py", "0" * 64)
     run = Run(token=TOKEN, log_root=tmp_path, transport_factory=_never, now_utc=lambda: NOW, out=lambda s: None)
-    with pytest.raises(Refused, match="not 619e6ae's"):
+    with pytest.raises(Refused, match="not bbc1cfb's"):
         run.execute()
     assert list(tmp_path.iterdir()) == []
 

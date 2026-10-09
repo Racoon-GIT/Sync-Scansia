@@ -3,7 +3,7 @@ of these (brief, addition 2). Its operation type and root fields are read off th
 text by :func:`operation` — never off ``transport.is_mutation``, which a comment
 in front of ``mutation`` would fool (brief, addition 1).
 
-F7's documents are imported from the modules Render runs, never copied (list §1:
+F7's documents are imported from the pinned modules (contract.CODE_PINS), never copied (list §1:
 D1–D20 minus D5 / D7, which F7 never sends and §5 never names). The test-only
 ones are defined here, once each.
 """
