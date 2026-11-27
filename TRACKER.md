@@ -19,6 +19,7 @@ Pipeline: shipped · item: W5 OUTLET_PRODUCT_ID backfill (close-out wave 2) · p
 **Next**:
 - [ ] Nothing open for this lane: idle for the coordinator. The first F7.4 publish (preview A) is the coordinator's; F2 (93 SKUs without `PRICE_OUTLET`) is Ale's, not decided (D59).
 - [ ] Not granted, each its own gate: the suspended cron's deletion and the `GSPREAD_*` / Google env vars' removal (SERVER / Ale).
+- [ ] API-PIN residue (Scansia close-out 2026-11-27, closed there as "no live reader"): `render.yaml` still describes the cron `Sync-Scansia` (`python -m main`, `SHOPIFY_API_VERSION` 2025-01) deleted on Render 2026-11-02 (W10a); `src/reorder_collection.py:31` defaults to 2025-01 (below 2026-07 the new-model collections are invisible). The live service runs 2026-10 by construction (`backend/config.py` pin, fail-closed boot `backend/app.py:107-113`). Next code push of this repo: drop the cron block (or `render.yaml`), fix or remove the legacy `src/` runner's default, and the stale comment `backend/services/resolvers.py:47-49`.
 - [ ] Deferred (runner branch): `runner.py:353`'s re-run hint and S4.7's `if live:`; list 2 §5 "Writes at `M`"; a later list's `A` borrows no live product's files.
 
 **Active constraints & decisions**:
