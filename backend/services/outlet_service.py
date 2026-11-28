@@ -74,6 +74,9 @@ BRANCH_CREATE = "CREATE"
 BRANCH_ACTIVE = "ACTIVE"
 BRANCH_DRAFT = "DRAFT"
 
+# PUB-NS: a SKU whose every size the target product lacks — held, nothing written, sizes listed.
+REASON_SIZE_MISSING = "size_missing"
+
 # How long a publish waits for the lease (a decrement in flight).
 PUBLISH_TAKE_BOUND_S = 120.0
 
@@ -85,6 +88,7 @@ _STATUS_BY_REASON = {
     "price_conflict": "PRICE_CONFLICT",
     "quarantine": "QUARANTINED",
     "unexpected_status": "SKIPPED",
+    REASON_SIZE_MISSING: "SKIPPED",           # PUB-NS: held (§3.4), nothing written; the reason rides in the warnings
     "unresolved": "UNRESOLVED",
 }
 
@@ -229,11 +233,17 @@ def _reason_status(reason: Optional[str]) -> str:
 def _nonpub(sku: str, branch: Optional[str], reason: str, *, warnings: List[str], plan_hash: str,
             target_gid: Optional[str] = None, source_gid: Optional[str] = None,
             outlet_title: Optional[str] = None, live_status: Optional[str] = None,
-            price: Optional[str] = None, compare_at: Optional[str] = None) -> PlanAction:
+            price: Optional[str] = None, compare_at: Optional[str] = None, price_ok: bool = False,
+            size_targets: Tuple["SizeTarget", ...] = (), unmatched_sizes: Tuple[str, ...] = ()) -> PlanAction:
     return PlanAction(sku=sku, branch=branch, publishable=False, reason=reason, target_gid=target_gid,
                       source_gid=source_gid, outlet_title=outlet_title, live_status=live_status, price=price,
-                      compare_at=compare_at, price_ok=False, size_targets=(), unmatched_sizes=(),
-                      warnings=tuple(warnings), plan_hash=plan_hash)
+                      compare_at=compare_at, price_ok=price_ok, size_targets=size_targets,
+                      unmatched_sizes=unmatched_sizes, warnings=tuple(warnings), plan_hash=plan_hash)
+
+
+def _every_size_missing(targets: List[SizeTarget]) -> bool:
+    """PUB-NS: there is a size to add and the target product has the variant of none of them."""
+    return bool(targets) and not any(t.matched for t in targets)
 
 
 # =============================================================================
@@ -344,6 +354,11 @@ def _plan_sku(register: Any, transport: Any, promo: str, sg: _SkuGroups) -> Plan
                            target_gid=gid, live_status=status, price=pr.price, compare_at=pr.compare_at, plan_hash=ph)
         targets, unmatched, tw = _targets(sku, sg.groups, inv, out_pairs)
         extra = ["draft_revive:fresh_return"] if status == BRANCH_DRAFT else []
+        if _every_size_missing(targets):     # held (§3.4): the hash binds the hold, so a variant added since fails the verify
+            return _nonpub(sku, status, REASON_SIZE_MISSING, warnings=warnings + extra + tw, target_gid=gid,
+                           live_status=status, price=pr.price, compare_at=pr.compare_at, price_ok=True,
+                           size_targets=tuple(targets), unmatched_sizes=tuple(unmatched),
+                           plan_hash=_plan_hash(gid, f"{REASON_SIZE_MISSING}:{status}", status))
         return PlanAction(sku=sku, branch=status, publishable=True, reason=None, target_gid=gid, source_gid=None,
                           outlet_title=None, live_status=status, price=pr.price, compare_at=pr.compare_at,
                           price_ok=True, size_targets=tuple(targets), unmatched_sizes=tuple(unmatched),
@@ -366,6 +381,11 @@ def _plan_sku(register: Any, transport: Any, promo: str, sg: _SkuGroups) -> Plan
                        source_gid=source_gid, outlet_title=title, price=pr.price, compare_at=pr.compare_at, plan_hash=ph)
     src_variants = ops.get_product_variants(transport, source_gid)
     targets, unmatched, tw = _targets(sku, sg.groups, src_variants, out_pairs)
+    if _every_size_missing(targets):
+        return _nonpub(sku, BRANCH_CREATE, REASON_SIZE_MISSING, warnings=warnings + tw, source_gid=source_gid,
+                       outlet_title=title, price=pr.price, compare_at=pr.compare_at, price_ok=True,
+                       size_targets=tuple(targets), unmatched_sizes=tuple(unmatched),
+                       plan_hash=_plan_hash(source_gid, f"{REASON_SIZE_MISSING}:{BRANCH_CREATE}", ""))
     return PlanAction(sku=sku, branch=BRANCH_CREATE, publishable=True, reason=None, target_gid=None,
                       source_gid=source_gid, outlet_title=title, live_status=None, price=pr.price,
                       compare_at=pr.compare_at, price_ok=True, size_targets=tuple(targets),

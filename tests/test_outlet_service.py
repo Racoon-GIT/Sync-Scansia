@@ -195,7 +195,7 @@ def test_size_primary_exact_match_withholds_a_variant_of_another_sku():
     st = act.size_targets[0]
     assert st.size == "42" and not st.matched and st.variant_id is None and act.unmatched_sizes == ("42",)
     assert "sku_mismatch_on_size:42:ZZZ" in act.warnings
-    assert rep.outcomes[0].status == "NOTHING_TO_ADD" and "duplicate" not in w.shop.names()
+    assert rep.outcomes[0].status == "SKIPPED" and "duplicate" not in w.shop.names()
     assert len(w.unstamped()) == 2
 
 
@@ -308,7 +308,7 @@ def test_fix5_sku_cross_check_fires_on_active_branch():
     plan = w.preview()
     assert "sku_mismatch_on_size:42:OTHER-SKU" in plan.actions[0].warnings
     rep = w.apply(plan)
-    assert rep.outcomes[0].status == "NOTHING_TO_ADD" and w.mutated() == []
+    assert rep.outcomes[0].status == "SKIPPED" and w.mutated() == []
     assert w.shop.available(out.gid, "42") == 0 and len(w.unstamped()) == 2
 
 
@@ -757,13 +757,13 @@ def test_f1_a_pair_never_raises_a_variant_of_another_sku(status):
     out = _f1_outlet(w, status=status)
     plan = w.preview()
     (act,) = plan.actions
-    assert act.publishable and act.branch == status
+    assert not act.publishable and act.reason == "size_missing" and act.branch == status   # PUB-NS: held
     (st,) = act.size_targets
     assert (st.size, st.matched, st.variant_id, st.inventory_item_id) == ("39", False, None, None)
     assert act.unmatched_sizes == ("39",)
     assert f"sku_mismatch_on_size:39:{F1_FOREIGN}" in act.warnings      # the preview says why
     rep = w.apply(plan)
-    assert rep.outcomes[0].status == "NOTHING_TO_ADD"
+    assert rep.outcomes[0].status == "SKIPPED"
     assert f"sku_mismatch_on_size:39:{F1_FOREIGN}" in rep.outcomes[0].warnings
     assert w.mutated() == [] and w.shop.available(out.gid, "39") == 0
     assert w.unstamped() == events and w.rows() == []                   # pending, never stamped
@@ -793,7 +793,7 @@ def test_f1_create_never_duplicates_for_a_size_whose_source_variant_is_another_s
     act = plan.actions[0]
     assert act.branch == "CREATE" and act.unmatched_sizes == ("39",)
     assert f"sku_mismatch_on_size:39:{F1_FOREIGN}" in act.warnings
-    assert rep.outcomes[0].status == "NOTHING_TO_ADD" and w.mutated() == []
+    assert rep.outcomes[0].status == "SKIPPED" and w.mutated() == []
 
 
 def test_f1_a_trailing_space_is_the_pairs_sku_as_consume_reads_it():
@@ -821,7 +821,7 @@ def test_f1_a_blank_variant_sku_is_withheld_like_another_sku(blank):
     act = plan.actions[0]
     assert act.unmatched_sizes == ("39",) and not act.size_targets[0].matched
     assert f"sku_mismatch_on_size:39:{variants.BLANK_SKU}" in act.warnings
-    assert rep.outcomes[0].status == "NOTHING_TO_ADD" and w.mutated() == []
+    assert rep.outcomes[0].status == "SKIPPED" and w.mutated() == []
     assert w.shop.available(out.gid, "39") == 0 and w.unstamped() == [e]
 
 
@@ -850,7 +850,7 @@ def test_f1_a_leading_space_is_another_sku_as_consume_reads_it():
     out = _f1_outlet(w, status="DRAFT", foreign=" " + F1_SKU)
     plan, rep = w.run()
     assert plan.actions[0].unmatched_sizes == ("39",)
-    assert rep.outcomes[0].status == "NOTHING_TO_ADD" and w.shop.available(out.gid, "39") == 0
+    assert rep.outcomes[0].status == "SKIPPED" and w.shop.available(out.gid, "39") == 0
     assert w.unstamped() == [e]
 
 
