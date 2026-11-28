@@ -234,7 +234,7 @@ def _nonpub(sku: str, branch: Optional[str], reason: str, *, warnings: List[str]
             target_gid: Optional[str] = None, source_gid: Optional[str] = None,
             outlet_title: Optional[str] = None, live_status: Optional[str] = None,
             price: Optional[str] = None, compare_at: Optional[str] = None, price_ok: bool = False,
-            size_targets: Tuple["SizeTarget", ...] = (), unmatched_sizes: Tuple[str, ...] = ()) -> PlanAction:
+            size_targets: Tuple[SizeTarget, ...] = (), unmatched_sizes: Tuple[str, ...] = ()) -> PlanAction:
     return PlanAction(sku=sku, branch=branch, publishable=False, reason=reason, target_gid=target_gid,
                       source_gid=source_gid, outlet_title=outlet_title, live_status=live_status, price=price,
                       compare_at=compare_at, price_ok=price_ok, size_targets=size_targets,
